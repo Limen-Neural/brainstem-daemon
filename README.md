@@ -4,6 +4,7 @@
 [![Codecov](https://codecov.io/gh/Limen-Neural/brainstem-daemon/graph/badge.svg)](https://codecov.io/gh/Limen-Neural/brainstem-daemon)
 [![Codacy](https://app.codacy.com/gh/Limen-Neural/brainstem-daemon/badge.svg)](https://app.codacy.com/gh/Limen-Neural/brainstem-daemon/dashboard)
 [![Maintainability](https://qlty.sh/gh/Limen-Neural/projects/brainstem-daemon/maintainability.svg)](https://qlty.sh/gh/Limen-Neural/projects/brainstem-daemon)
+[![CodeScene Average Code Health for brainstem-daemon](https://codescene.io/projects/85251/status-badges/average-code-health?component-name=Brainstem-daemon)](https://codescene.io/projects/85251/architecture/biomarkers?component=Brainstem-daemon)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 Headless spiking neural-network runtime written in Rust.
