@@ -761,13 +761,12 @@ impl OccurrenceLimiter {
             self.last_emitted_at = None;
         }
         self.occurrences = self.occurrences.saturating_add(1);
-        let count_due =
-            self.occurrences == 1 || (self.occurrences - 1).is_multiple_of(self.interval);
-        let time_due = match self.last_emitted_at {
-            None => true,
-            Some(prev) => now.saturating_duration_since(prev) >= self.min_gap,
-        };
-        if self.occurrences == 1 || (count_due && time_due) {
+        // The first occurrence is at offset zero and has no preceding emission.
+        let count_due = (self.occurrences - 1).is_multiple_of(self.interval);
+        let time_due = self
+            .last_emitted_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= self.min_gap);
+        if count_due && time_due {
             let suppressed = self.occurrences.saturating_sub(self.emitted + 1);
             self.emitted = self.occurrences;
             self.last_emitted_at = Some(now);
