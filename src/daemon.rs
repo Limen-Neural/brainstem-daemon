@@ -631,15 +631,17 @@ fn validate_restored_pair(
             }
         }
     }
-    if network.neurons.len() != cfg.lif_count
-        || network.iz_neurons.len() != cfg.izh_count
-        || network.num_channels != cfg.channels
-    {
+    let restored = (
+        network.neurons.len(),
+        network.iz_neurons.len(),
+        network.num_channels,
+    );
+    if restored != (cfg.lif_count, cfg.izh_count, cfg.channels) {
         bail!(
             "restored network dimensions ({}/{}/{}) do not match config lif_count/izh_count/channels ({}/{}/{})",
-            network.neurons.len(),
-            network.iz_neurons.len(),
-            network.num_channels,
+            restored.0,
+            restored.1,
+            restored.2,
             cfg.lif_count,
             cfg.izh_count,
             cfg.channels
