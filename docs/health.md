@@ -116,7 +116,7 @@ estimating lateness, so it cannot report a skip that did not happen.
   or `live`;
 - missed network steps are not replayed — cadence realigns to the original
   schedule with no catch-up burst;
-- `run_for_ticks`/`drive_ticks` have no scheduler interval and always report 0;
+- `run_for_ticks` has no scheduler interval and always reports 0.
 - skips are attributed on the wakeup that observes the gap; a trailing
   unconsumed slot at shutdown is never counted.
 

@@ -48,7 +48,7 @@ pub struct RuntimeStats {
     /// scheduler periods that never ran. The two are not complements: a
     /// consumed tick still steps the network (on queued or zero-filled input),
     /// so `ticks` can keep rising while `ticks_skipped` grows. `run_for_ticks`
-    /// / `drive_ticks` have no scheduler interval, so they always report 0.
+    /// has no scheduler interval, so it always reports 0.
     pub ticks_skipped: u64,
     pub accepted_batches: u64,
     pub rejected_batches: u64,
@@ -213,7 +213,7 @@ impl BrainstemDaemon {
                 }
             };
 
-        let (mut network, _) = match boot_network(&mut *backend.source, &cfg, &health, restored) {
+        let (network, _) = match boot_network(&mut *backend.source, &cfg, &health, restored) {
             Ok(pair) => pair,
             Err(err) => {
                 abort_startup(&ingress, &mut backend, control_stop, control_task).await;
@@ -226,10 +226,7 @@ impl BrainstemDaemon {
         ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut skip_tracker = SkipTracker::new(tick_duration);
 
-        let mut stimuli = vec![0.0; cfg.channels];
-        let mut spike_buf: Vec<LocalSpikeEvent> = Vec::with_capacity(128);
-        let mut stats = RuntimeStats::default();
-        let mut diagnostics = TickDiagnostics::default();
+        let mut state = TickState::new(network, ingress, health);
         let mut heartbeat = time::interval_at(
             time::Instant::now() + Duration::from_secs(60),
             Duration::from_secs(60),
@@ -241,26 +238,16 @@ impl BrainstemDaemon {
         loop {
             tokio::select! {
                 scheduled = ticker.tick() => {
-                    observe_and_record_skips(scheduled, &mut skip_tracker, &mut stats, &mut diagnostics);
-                    run_tick_published(
-                        &mut *backend.source,
-                        &mut network,
-                        &mut *backend.sink,
-                        &mut stimuli,
-                        &mut spike_buf,
-                        &ingress,
-                        &mut TickReport {
-                            health: &health,
-                            stats: &mut stats,
-                            diagnostics: &mut diagnostics,
-                        },
+                    observe_and_record_skips(
+                        scheduled, &mut skip_tracker, &mut state.stats, &mut state.diagnostics,
                     );
+                    state.run_tick(&mut *backend.source, &mut *backend.sink);
                 }
-                _ = heartbeat.tick() => log_heartbeat(&stats),
+                _ = heartbeat.tick() => log_heartbeat(&state.stats),
                 _ = &mut shutdown => {
                     info!("Termination signal received, shutting down");
-                    health.apply(HealthEvent::BeginDrain);
-                    ingress.shutdown();
+                    state.health.apply(HealthEvent::BeginDrain);
+                    state.ingress.shutdown();
                     break;
                 }
             }
@@ -284,29 +271,22 @@ impl BrainstemDaemon {
         let mut backend = self.backend;
         let ingress = self.ingress;
         let health = self.health;
-        let mut stats = RuntimeStats::default();
 
-        let (mut network, provenance) =
-            match boot_network(&mut *backend.source, &cfg, &health, None) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    ingress.shutdown();
-                    shutdown_backend(&mut backend);
-                    return Err(err);
-                }
-            };
-        stats.loaded_checkpoint = Some(provenance);
-        drive_ticks(
-            ticks,
-            &mut backend,
-            &mut network,
-            &ingress,
-            &health,
-            &mut stats,
-            cfg.channels,
-        );
-        finish_bounded_run(&mut backend, &ingress)?;
-        Ok(stats)
+        let (network, provenance) = match boot_network(&mut *backend.source, &cfg, &health, None) {
+            Ok(pair) => pair,
+            Err(err) => {
+                ingress.shutdown();
+                shutdown_backend(&mut backend);
+                return Err(err);
+            }
+        };
+        let mut state = TickState::new(network, ingress, health);
+        state.stats.loaded_checkpoint = Some(provenance);
+        for _ in 0..ticks {
+            state.run_tick(&mut *backend.source, &mut *backend.sink);
+        }
+        finish_bounded_run(&mut backend, &state.ingress)?;
+        Ok(state.stats)
     }
 }
 
@@ -319,35 +299,6 @@ fn shutdown_backend(backend: &mut BackendPair) {
     }
     if let Err(e) = backend.source.shutdown() {
         warn!("Failed to shut down stimulus source: {e}");
-    }
-}
-
-fn drive_ticks(
-    ticks: u64,
-    backend: &mut BackendPair,
-    network: &mut SpikingNetwork,
-    ingress: &BoundedIngress,
-    health: &HealthHandle,
-    stats: &mut RuntimeStats,
-    channels: usize,
-) {
-    let mut stimuli = vec![0.0; channels];
-    let mut spike_buf: Vec<LocalSpikeEvent> = Vec::with_capacity(128);
-    let mut diagnostics = TickDiagnostics::default();
-    for _ in 0..ticks {
-        run_tick_published(
-            &mut *backend.source,
-            network,
-            &mut *backend.sink,
-            &mut stimuli,
-            &mut spike_buf,
-            ingress,
-            &mut TickReport {
-                health,
-                stats,
-                diagnostics: &mut diagnostics,
-            },
-        );
     }
 }
 
@@ -606,6 +557,14 @@ fn take_restored_network(
     Ok((network, provenance))
 }
 
+fn network_dimensions(network: &SpikingNetwork) -> (usize, usize, usize) {
+    (
+        network.neurons.len(),
+        network.iz_neurons.len(),
+        network.num_channels,
+    )
+}
+
 fn validate_restored_pair(
     cfg: &DaemonConfig,
     network: &SpikingNetwork,
@@ -631,11 +590,7 @@ fn validate_restored_pair(
             }
         }
     }
-    let restored = (
-        network.neurons.len(),
-        network.iz_neurons.len(),
-        network.num_channels,
-    );
+    let restored = network_dimensions(network);
     if restored != (cfg.lif_count, cfg.izh_count, cfg.channels) {
         bail!(
             "restored network dimensions ({}/{}/{}) do not match config lif_count/izh_count/channels ({}/{}/{})",
@@ -955,24 +910,95 @@ impl Default for TickDiagnostics {
     }
 }
 
-/// Run one tick, then publish the cumulative counters to the health handle.
-///
-/// Publishing is one in-memory event (no I/O, no backend lock) applied on every
-/// exit path of the tick, so scrapers see failures even when a tick returns early.
-fn run_tick_published(
-    source: &mut dyn StimulusSource,
-    network: &mut SpikingNetwork,
-    sink: &mut dyn SpikeSink,
-    stimuli: &mut [f32],
-    spike_buf: &mut Vec<LocalSpikeEvent>,
-    ingress: &BoundedIngress,
-    report: &mut TickReport<'_>,
-) {
-    run_tick(source, network, sink, stimuli, spike_buf, ingress, report);
-    let counters = RuntimeCounters::from(&*report.stats);
-    report
-        .health
-        .apply(HealthEvent::CountersPublished(counters));
+/// State reused across ticks in both scheduled and bounded runs.
+struct TickState {
+    network: SpikingNetwork,
+    ingress: BoundedIngress,
+    health: HealthHandle,
+    stimuli: Vec<f32>,
+    spike_buf: Vec<LocalSpikeEvent>,
+    stats: RuntimeStats,
+    diagnostics: TickDiagnostics,
+}
+
+impl TickState {
+    fn new(network: SpikingNetwork, ingress: BoundedIngress, health: HealthHandle) -> Self {
+        Self {
+            stimuli: vec![0.0; network.num_channels],
+            spike_buf: Vec::with_capacity(128),
+            network,
+            ingress,
+            health,
+            stats: RuntimeStats::default(),
+            diagnostics: TickDiagnostics::default(),
+        }
+    }
+
+    /// Publish counters after every tick, including early returns on failure.
+    fn run_tick(&mut self, source: &mut dyn StimulusSource, sink: &mut dyn SpikeSink) {
+        self.admit_backend_input(source);
+        self.step_network(sink);
+        let counters = RuntimeCounters::from(&self.stats);
+        self.health.apply(HealthEvent::CountersPublished(counters));
+    }
+
+    /// A missing or invalid backend packet must leave queued sensory input intact.
+    fn admit_backend_input(&mut self, source: &mut dyn StimulusSource) {
+        let Some(packet) = receive_backend_packet(source, &mut self.stats, &mut self.diagnostics)
+        else {
+            return;
+        };
+        // Already-rejected packets are counted once by account_and_admit_backend_packet.
+        if let Some(offender) = backend_non_finite(&packet) {
+            record_non_finite_rejection(offender, &mut self.stats, &mut self.diagnostics);
+            return;
+        }
+        if observes_ingress(&packet) {
+            self.health.apply(HealthEvent::IngressObserved);
+        }
+        account_and_admit_backend_packet(packet, &mut self.stats, &self.ingress);
+    }
+
+    fn step_network(&mut self, sink: &mut dyn SpikeSink) {
+        let drained = self.ingress.drain_for_tick();
+        observe_control_envelopes(&drained.control);
+        let packet = drained.into_packet();
+        apply_queue_pressure(&self.health, &self.ingress);
+
+        // Direct enqueues bypass the backend check (#66). Reject non-finite
+        // input before updating modulators or stepping the network. Keep the
+        // daemon live without counting a step or emitting a spike batch.
+        if let Some(offender) = crate::ingress::first_non_finite(&packet) {
+            record_non_finite_rejection(offender, &mut self.stats, &mut self.diagnostics);
+            self.health.apply(HealthEvent::TickSucceeded);
+            return;
+        }
+
+        let modulators = decode_inputs(&packet, &mut self.stimuli);
+        // The thread-local RNG used by step is never stored in the checkpoint.
+        let spike_ids = match self.network.step(&self.stimuli, &modulators) {
+            Ok(spikes) => spikes,
+            Err(e) => {
+                error!("Network step failed: {e}");
+                self.health.apply(HealthEvent::Fatal {
+                    code: FatalCode::Unspecified,
+                    detail: e.to_string(),
+                });
+                return;
+            }
+        };
+        self.stats.ticks += 1;
+        publish_spike_batch(
+            &spike_ids,
+            &mut self.spike_buf,
+            sink,
+            &mut TickReport {
+                health: &self.health,
+                stats: &mut self.stats,
+                diagnostics: &mut self.diagnostics,
+            },
+        );
+    }
 }
 
 fn receive_backend_packet(
@@ -1002,97 +1028,6 @@ fn receive_backend_packet(
             None
         }
     }
-}
-
-fn run_tick(
-    source: &mut dyn StimulusSource,
-    network: &mut SpikingNetwork,
-    sink: &mut dyn SpikeSink,
-    stimuli: &mut [f32],
-    spike_buf: &mut Vec<LocalSpikeEvent>,
-    ingress: &BoundedIngress,
-    report: &mut TickReport<'_>,
-) {
-    let TickReport {
-        health,
-        stats,
-        diagnostics,
-    } = report;
-    let backend_packet = receive_backend_packet(source, stats, diagnostics);
-
-    // Fail-closed finite gate: a live packet carrying any non-finite stimulus
-    // or modulator (NaN/+/-Inf) is rejected and counted here, before it can
-    // reach `network.step` (which errors on non-finite and would be treated as
-    // fatal). Modulators are validated before any held/cached or network state
-    // is updated. An already-`rejected` packet is left to the existing
-    // `rejected_batches` accounting below and is not admitted when it also
-    // carries a non-finite payload, so the drained-packet gate cannot count
-    // it a second time. Finite inputs are untouched.
-    let mut backend_packet = backend_packet;
-    if let Some(offender) = backend_packet.as_ref().and_then(backend_non_finite) {
-        record_non_finite_rejection(offender, stats, diagnostics);
-        // Drop the packet for this tick: skip IngressObserved, do not
-        // admit/enqueue it, and do not count it accepted. The tick still
-        // drains anything already queued. `decode_inputs` copies that
-        // sensory vector and zero-fills only the channels it does not cover.
-        backend_packet = None;
-    }
-
-    if backend_packet.as_ref().is_some_and(observes_ingress) {
-        health.apply(HealthEvent::IngressObserved);
-    }
-
-    // Admit through bounded class queues so a bursty backend cannot grow
-    // unbounded in-process, then drain control-first for this tick.
-    // `None` (skip or error) does not enqueue a placeholder that could evict
-    // in-process sensory. decode_inputs zero-fills when drain yields no stimuli.
-    if let Some(packet) = backend_packet {
-        account_and_admit_backend_packet(packet, stats, ingress);
-    }
-    let drained = ingress.drain_for_tick();
-    observe_control_envelopes(&drained.control);
-    let packet = drained.into_packet();
-    apply_queue_pressure(health, ingress);
-
-    // Second fail-closed finite gate, on the drained/merged packet. The
-    // backend-packet gate above only sees `source.next_ingress()`; packets
-    // injected through the public `BoundedIngress` handle
-    // (`BrainstemDaemon::ingress()` -> `enqueue`/`try_enqueue`) never pass it
-    // and surface only here, in the drained packet. This drained packet is the
-    // single choke point through which both the admitted-backend path and the
-    // direct-enqueue path flow, so validating it before `decode_inputs` closes
-    // the direct-ingress path required by issue #66. Modulators are validated
-    // here too, before any held/cached or network state is updated.
-    if let Some(offender) = crate::ingress::first_non_finite(&packet) {
-        record_non_finite_rejection(offender, stats, diagnostics);
-        // Skip the step for this tick without touching the network: do not call
-        // `network.step`, do not count a successful tick (`stats.ticks`), and do
-        // not emit a spike batch for the rejected input. The daemon stays live
-        // and keeps ticking (not fatal), mirroring the safe no-step exit used
-        // when there is nothing valid to publish.
-        health.apply(HealthEvent::TickSucceeded);
-        return;
-    }
-
-    let modulators = decode_inputs(&packet, stimuli);
-
-    // Note: decode_inputs already zero-fills any remaining channels when packet.stimuli is shorter.
-
-    // `step` is the thread-local RNG wrapper around 0.7 `step_with_rng`.
-    // The generator is not stored on the network and is not checkpointed.
-    let spike_ids = match network.step(stimuli, &modulators) {
-        Ok(spikes) => spikes,
-        Err(e) => {
-            error!("Network step failed: {e}");
-            health.apply(HealthEvent::Fatal {
-                code: FatalCode::Unspecified,
-                detail: e.to_string(),
-            });
-            return;
-        }
-    };
-    stats.ticks += 1;
-    publish_spike_batch(&spike_ids, spike_buf, sink, report);
 }
 
 fn publish_spike_batch(
@@ -1210,66 +1145,34 @@ fn observe_control_envelopes(packets: &[IngressPacket]) {
     );
 }
 
-/// decode_inputs now takes an IngressPacket.
-/// When packet.modulators is None (the common stub path in PR A), we return defaults.
-/// This mirrors the previous "short readout" fallback behavior.
+/// Copy the available channels and clear any values left by the previous tick.
 fn decode_inputs(packet: &IngressPacket, stimuli: &mut [f32]) -> NeuroModulators {
-    let readout = &packet.stimuli;
-    let channels = stimuli.len();
-    let upto = readout.len().min(channels);
-    stimuli[..upto].copy_from_slice(&readout[..upto]);
-    if readout.len() < channels {
-        stimuli[upto..].fill(0.0);
-    }
-    if let Some(mask) = packet.valid_mask.as_ref() {
-        for (idx, valid) in mask.iter().enumerate().take(channels) {
-            if !*valid {
-                stimuli[idx] = 0.0;
+    let width = packet.stimuli.len().min(stimuli.len());
+    stimuli[..width].copy_from_slice(&packet.stimuli[..width]);
+    stimuli[width..].fill(0.0);
+    if let Some(mask) = &packet.valid_mask {
+        for (value, &valid) in stimuli.iter_mut().zip(mask) {
+            if !valid {
+                *value = 0.0;
             }
         }
     }
 
-    match packet.modulators.as_ref() {
-        Some(mods) if mods.len() >= NEUROMODULATOR_COUNT => {
-            return NeuroModulators {
-                dopamine: mods[0],
-                serotonin: mods[1],
-                acetylcholine: mods[2],
-                norepinephrine: mods[3],
-            };
-        }
-        _ => {}
-    }
-
-    // No modulators provided (or short) → defaults.
-    // Comment: this is the hot path for stub backends in the temporary decoupling.
-    NeuroModulators::default()
+    decode_modulators(packet.modulators.as_deref())
 }
 
-// Test hook so we can drive the tick logic from unit tests without making run_tick public.
-#[cfg(test)]
-pub(crate) fn run_tick_for_test(
-    source: &mut dyn StimulusSource,
-    network: &mut SpikingNetwork,
-    sink: &mut dyn SpikeSink,
-    stimuli: &mut [f32],
-    spike_buf: &mut Vec<LocalSpikeEvent>,
-) {
-    let ingress = BoundedIngress::new(IngressConfig::default()).expect("default ingress");
-    let health = HealthHandle::started(HealthLimits::default());
-    run_tick(
-        source,
-        network,
-        sink,
-        stimuli,
-        spike_buf,
-        &ingress,
-        &mut TickReport {
-            health: &health,
-            stats: &mut RuntimeStats::default(),
-            diagnostics: &mut TickDiagnostics::default(),
-        },
-    );
+fn decode_modulators(values: Option<&[f32]>) -> NeuroModulators {
+    let Some(&[dopamine, serotonin, acetylcholine, norepinephrine]) =
+        values.and_then(|mods| mods.first_chunk::<NEUROMODULATOR_COUNT>())
+    else {
+        return NeuroModulators::default();
+    };
+    NeuroModulators {
+        dopamine,
+        serotonin,
+        acetylcholine,
+        norepinephrine,
+    }
 }
 
 #[cfg(test)]
@@ -1348,8 +1251,7 @@ mod tests {
     fn daemon_is_live_not_ready_before_run() {
         let daemon = BrainstemDaemon::new(sample_config());
         let snap = daemon.health_snapshot();
-        assert!(snap.live);
-        assert!(!snap.ready);
+        assert_eq!((snap.live, snap.ready), (true, false));
         assert_eq!(snap.phase, crate::health::HealthPhase::Starting);
         assert!(!snap.reasons.is_empty());
     }
@@ -1386,10 +1288,15 @@ mod tests {
         };
         let mut stimuli = vec![0.0; 4];
         let mods = decode_inputs(&packet, &mut stimuli);
-        assert_eq!(mods.dopamine, 0.5);
-        assert_eq!(mods.serotonin, 0.6);
-        assert_eq!(mods.acetylcholine, 0.7);
-        assert_eq!(mods.norepinephrine, 0.8);
+        assert_eq!(
+            mods,
+            NeuroModulators {
+                dopamine: 0.5,
+                serotonin: 0.6,
+                acetylcholine: 0.7,
+                norepinephrine: 0.8,
+            }
+        );
     }
 
     #[test]
@@ -1414,15 +1321,34 @@ mod tests {
 
     #[test]
     fn decode_inputs_defaults_modulators_when_short() {
-        let packet = IngressPacket {
-            stimuli: vec![0.1, 0.2],
-            modulators: None,
+        let mut stimuli = [1.0; 4];
+        for modulators in [None, Some(vec![0.5, 0.6, 0.7])] {
+            let packet = IngressPacket {
+                stimuli: vec![0.1, 0.2],
+                modulators,
+                ..Default::default()
+            };
+            let mods = decode_inputs(&packet, &mut stimuli);
+            assert_eq!(stimuli, [0.1, 0.2, 0.0, 0.0]);
+            assert_eq!(mods, NeuroModulators::default());
+        }
+    }
+
+    #[test]
+    fn decode_inputs_bounds_masks_and_clears_reused_channels() {
+        let mut stimuli = [0.0; 3];
+        let mut packet = IngressPacket {
+            stimuli: vec![1.0, 2.0, 3.0, 4.0],
+            valid_mask: Some(vec![false]),
             ..Default::default()
         };
-        let mut stimuli = vec![0.0; 4];
-        let mods = decode_inputs(&packet, &mut stimuli);
-        assert_eq!(stimuli, vec![0.1, 0.2, 0.0, 0.0]);
-        assert_eq!(mods, NeuroModulators::default());
+        decode_inputs(&packet, &mut stimuli);
+        assert_eq!(stimuli, [0.0, 2.0, 3.0]);
+
+        packet.stimuli.truncate(1);
+        packet.valid_mask = Some(vec![true, true, true, false]);
+        decode_inputs(&packet, &mut stimuli);
+        assert_eq!(stimuli, [1.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -1451,18 +1377,20 @@ mod tests {
         assert!(daemon.is_ok());
     }
 
+    fn config_error(cfg: DaemonConfig) -> String {
+        match BrainstemDaemon::try_with_backend(cfg, BackendPair::stub()) {
+            Ok(_) => panic!("expected invalid daemon configuration to fail"),
+            Err(err) => err.to_string(),
+        }
+    }
+
     #[test]
     fn daemon_rejects_total_neurons_above_u16_max() {
         let mut cfg = sample_config();
         cfg.lif_count = u16::MAX as usize;
         cfg.izh_count = 1;
 
-        let err = match BrainstemDaemon::try_with_backend(cfg, BackendPair::stub()) {
-            Ok(_) => panic!("expected invalid neuron count to fail"),
-            Err(err) => err,
-        };
-        let message = err.to_string();
-
+        let message = config_error(cfg);
         assert!(
             message.contains("lif_count + izh_count") && message.contains("exceeds u16::MAX"),
             "unexpected error: {message}"
@@ -1475,12 +1403,7 @@ mod tests {
         cfg.lif_count = usize::MAX;
         cfg.izh_count = 1;
 
-        let err = match BrainstemDaemon::try_with_backend(cfg, BackendPair::stub()) {
-            Ok(_) => panic!("expected usize overflow to fail"),
-            Err(err) => err,
-        };
-        let message = err.to_string();
-
+        let message = config_error(cfg);
         assert!(
             message.contains("overflows usize"),
             "unexpected error: {message}"
@@ -1581,18 +1504,9 @@ mod tests {
     #[test]
     fn live_run_rejects_simulation_provenance() {
         let mut cfg = sample_config();
-        cfg.runtime_mode = RuntimeMode::Live;
         cfg.izh_count = 0;
-        let network = SpikingNetwork::with_dimensions(cfg.lif_count, cfg.izh_count, cfg.channels);
-        let provenance = ModelProvenance {
-            schema_id: crate::checkpoint::SIMULATION_SCHEMA_ID.to_string(),
-            source_path: PathBuf::from("<simulation>"),
-            content_sha256: "none".to_string(),
-            model_id: "simulation/blank".to_string(),
-            encoder: None,
-            source: None,
-            frozen_lineage: None,
-        };
+        let (network, provenance) = checkpoint::restore_network(&cfg).unwrap();
+        cfg.runtime_mode = RuntimeMode::Live;
         let err = match take_restored_network(&cfg, Some((network, provenance))) {
             Ok(_) => panic!("live mode must reject a blank simulation pair"),
             Err(err) => err,
@@ -1630,31 +1544,11 @@ mod tests {
 
     #[test]
     fn stub_backend_basic_tick() {
-        let mut source = crate::backend::StubStimulusSource;
-        let mut sink = CollectingSpikeSink::new();
-        let mut network = SpikingNetwork::with_dimensions(2, 0, 2);
-        let mut stimuli = vec![0.0; 2];
-        let mut spike_buf: Vec<crate::backend::SpikeEvent> = Vec::new();
-        let ingress = BoundedIngress::new(IngressConfig::default()).expect("default ingress");
-        let health = HealthHandle::started(HealthLimits::default());
+        let mut fixture = TickFixture::new(2, DIAGNOSTIC_INTERVAL);
+        fixture.tick(&mut crate::backend::StubStimulusSource);
 
-        run_tick(
-            &mut source,
-            &mut network,
-            &mut sink,
-            &mut stimuli,
-            &mut spike_buf,
-            &ingress,
-            &mut TickReport {
-                health: &health,
-                stats: &mut RuntimeStats::default(),
-                diagnostics: &mut TickDiagnostics::default(),
-            },
-        );
-
-        assert_eq!(sink.emitted.len(), 1);
-        let snap = health.snapshot();
-        assert!(snap.live);
+        fixture.assert_steps(1);
+        let snap = fixture.snapshot();
         assert!(
             snap.last_successful_tick_ms.is_some(),
             "a successful network step must update last_successful_tick"
@@ -1666,6 +1560,31 @@ mod tests {
         assert!(
             snap.input_freshness.age_ms.is_none(),
             "empty stub packets must not count as ingress"
+        );
+    }
+
+    #[test]
+    fn failed_emit_publishes_counters_after_a_successful_step() {
+        struct FailingSink;
+        impl SpikeSink for FailingSink {
+            fn emit(&mut self, _: &[LocalSpikeEvent], _: Duration) -> Result<()> {
+                bail!("synthetic sink failure")
+            }
+        }
+
+        let mut fixture = TickFixture::new(1, 10);
+        fixture.state.run_tick(&mut NoneSource, &mut FailingSink);
+        let snap = fixture.snapshot();
+        assert!(snap.fatal.is_some());
+        assert!(snap.last_successful_tick_ms.is_none());
+        assert_eq!(
+            snap.counters,
+            RuntimeCounters {
+                ticks: 1,
+                emit_errors: 1,
+                diagnostic_emissions: 1,
+                ..Default::default()
+            }
         );
     }
 
@@ -1682,32 +1601,15 @@ mod tests {
             }
         }
 
-        let ingress = BoundedIngress::new(IngressConfig::default()).unwrap();
-        let health = HealthHandle::started(HealthLimits::default());
+        let mut fixture = TickFixture::new(1, 10);
         let mut source = FailingSource;
-        let mut sink = CollectingSpikeSink::new();
-        let mut network = SpikingNetwork::with_dimensions(1, 0, 1);
-        let mut stimuli = [0.0];
-        let mut spike_buf = Vec::new();
-        let mut stats = RuntimeStats::default();
-        let mut diagnostics = TickDiagnostics::new(10);
-
         for _ in 0..25 {
-            run_tick(
-                &mut source,
-                &mut network,
-                &mut sink,
-                &mut stimuli,
-                &mut spike_buf,
-                &ingress,
-                &mut TickReport {
-                    health: &health,
-                    stats: &mut stats,
-                    diagnostics: &mut diagnostics,
-                },
-            );
+            fixture.tick(&mut source);
         }
 
+        let TickState {
+            stats, diagnostics, ..
+        } = fixture.state;
         assert_eq!(stats.receive_errors, 25);
         assert_eq!(stats.rejected_batches, 25);
         assert_interval_10_emission_pattern(&stats, &diagnostics);
@@ -1767,75 +1669,75 @@ mod tests {
         }
     }
 
-    /// Shared tick harness so repeating and sequenced sources do not duplicate
-    /// the `run_tick` setup (CodeScene duplication gate).
+    struct NoneSource;
+
+    impl StimulusSource for NoneSource {
+        fn next_ingress(&mut self) -> Result<Option<IngressPacket>> {
+            Ok(None)
+        }
+        fn initialize(&mut self, _model_path: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+    }
+
     struct TickFixture {
-        ingress: BoundedIngress,
-        health: HealthHandle,
+        state: TickState,
         sink: CollectingSpikeSink,
-        network: SpikingNetwork,
-        stimuli: Vec<f32>,
-        spike_buf: Vec<LocalSpikeEvent>,
-        stats: RuntimeStats,
-        diagnostics: TickDiagnostics,
     }
 
     impl TickFixture {
         fn new(channels: usize, interval: u64) -> Self {
+            let network = SpikingNetwork::with_dimensions(channels, 0, channels);
+            let mut fixture = Self::with_network(network, IngressConfig::default());
+            fixture.state.diagnostics = TickDiagnostics::new(interval);
+            fixture
+        }
+
+        fn with_network(network: SpikingNetwork, config: IngressConfig) -> Self {
+            let ingress = BoundedIngress::new(config).unwrap();
+            let health = HealthHandle::started(HealthLimits::default());
             Self {
-                ingress: BoundedIngress::new(IngressConfig::default()).unwrap(),
-                health: HealthHandle::started(HealthLimits::default()),
+                state: TickState::new(network, ingress, health),
                 sink: CollectingSpikeSink::new(),
-                network: SpikingNetwork::with_dimensions(channels, 0, channels),
-                stimuli: vec![0.0; channels],
-                spike_buf: Vec::new(),
-                stats: RuntimeStats::default(),
-                diagnostics: TickDiagnostics::new(interval),
             }
         }
 
         fn tick(&mut self, source: &mut dyn StimulusSource) {
-            run_tick(
-                source,
-                &mut self.network,
-                &mut self.sink,
-                &mut self.stimuli,
-                &mut self.spike_buf,
-                &self.ingress,
-                &mut TickReport {
-                    health: &self.health,
-                    stats: &mut self.stats,
-                    diagnostics: &mut self.diagnostics,
-                },
+            self.state.run_tick(source, &mut self.sink);
+            // Every exit path publishes the latest counters, including rejected inputs.
+            assert_eq!(
+                self.snapshot().counters,
+                RuntimeCounters::from(&self.state.stats)
             );
+        }
+
+        fn snapshot(&self) -> HealthSnapshot {
+            self.state.health.snapshot()
+        }
+
+        #[track_caller]
+        fn assert_batches(&self, accepted: u64, rejected: u64, last_id: Option<u64>) {
+            let stats = &self.state.stats;
+            assert_eq!(stats.accepted_batches, accepted);
+            assert_eq!(stats.rejected_batches, rejected);
+            assert_eq!(stats.last_batch_id, last_id);
+        }
+
+        #[track_caller]
+        fn assert_steps(&self, steps: u64) {
+            assert!(self.snapshot().live);
+            assert_eq!(self.state.stats.ticks, steps);
+            assert_eq!(self.sink.emitted.len() as u64, steps);
         }
     }
 
-    /// Drive `ticks` ticks with the same packet through a fresh 1-channel
-    /// network, returning the collected sink, stats, diagnostics, and health.
-    fn drive_repeating(
-        packet: IngressPacket,
-        ticks: usize,
-        interval: u64,
-    ) -> (
-        CollectingSpikeSink,
-        RuntimeStats,
-        TickDiagnostics,
-        HealthHandle,
-        SpikingNetwork,
-    ) {
+    fn drive_repeating(packet: IngressPacket, ticks: usize, interval: u64) -> TickFixture {
         let mut fixture = TickFixture::new(1, interval);
         let mut source = RepeatingSource { packet };
         for _ in 0..ticks {
             fixture.tick(&mut source);
         }
-        (
-            fixture.sink,
-            fixture.stats,
-            fixture.diagnostics,
-            fixture.health,
-            fixture.network,
-        )
+        fixture
     }
 
     fn assert_non_finite_stimulus_rejected(value: f32) {
@@ -1844,28 +1746,14 @@ mod tests {
             batch_id: Some(7),
             ..Default::default()
         };
-        let (sink, stats, diagnostics, health, _network) = drive_repeating(packet, 25, 10);
-
-        // Counted as rejected, never accepted, and the daemon keeps ticking
-        // (25 successful ticks emitted, not fatal).
-        assert_eq!(stats.rejected_batches, 25, "value {value:?}");
-        assert_eq!(stats.accepted_batches, 0, "value {value:?}");
-        assert!(stats.last_batch_id.is_none(), "value {value:?}");
-        assert_eq!(stats.ticks, 25, "value {value:?}");
-        assert_eq!(sink.emitted.len(), 25, "value {value:?}");
-
-        let snap = health.snapshot();
-        assert!(snap.live, "daemon must stay live: value {value:?}");
+        let fixture = drive_repeating(packet, 25, 10);
+        fixture.assert_batches(0, 25, None);
+        fixture.assert_steps(25);
         assert!(
-            snap.input_freshness.age_ms.is_none(),
+            fixture.snapshot().input_freshness.age_ms.is_none(),
             "rejected input must not count as fresh ingress: value {value:?}"
         );
-
-        // Diagnostics are rate-limited exactly like the receive-error path
-        // (interval 10 over 25 occurrences: emit at 1, 11, 21).
-        assert_eq!(stats.diagnostic_emissions, 3, "value {value:?}");
-        assert_eq!(stats.suppressed_diagnostics, 22, "value {value:?}");
-        assert_eq!(diagnostics.suppressed_total(), 4, "value {value:?}");
+        assert_interval_10_emission_pattern(&fixture.state.stats, &fixture.state.diagnostics);
     }
 
     #[test]
@@ -1883,41 +1771,27 @@ mod tests {
             batch_id: Some(9),
             ..Default::default()
         };
-        let (sink, stats, _diag, health, network) = drive_repeating(packet, 3, 1_000);
-
-        assert_eq!(stats.rejected_batches, 3);
-        assert_eq!(stats.accepted_batches, 0);
-        assert_eq!(sink.emitted.len(), 3);
-        assert!(health.snapshot().live);
-        // Modulators are validated before any network/held state update, so the
-        // network's modulator snapshot stays at its default.
-        assert_eq!(network.modulators, NeuroModulators::default());
+        let fixture = drive_repeating(packet, 3, 1_000);
+        fixture.assert_batches(0, 3, None);
+        fixture.assert_steps(3);
+        assert_eq!(fixture.state.network.modulators, NeuroModulators::default());
     }
 
     #[test]
     fn finite_wrong_width_packet_is_accepted_not_rejected() {
         // stimuli length (3) != channels (1): still ACCEPTED; decode_inputs
         // truncates. accepted_batches increments only because batch_id is Some.
-        let packet = IngressPacket {
-            stimuli: vec![0.1, 0.2, 0.3],
-            batch_id: Some(11),
-            ..Default::default()
-        };
-        let (sink, stats, _diag, _health, _network) = drive_repeating(packet, 1, 1_000);
-        assert_eq!(stats.rejected_batches, 0);
-        assert_eq!(stats.accepted_batches, 1);
-        assert_eq!(stats.last_batch_id, Some(11));
-        assert_eq!(sink.emitted.len(), 1);
-
-        // Same shape but no batch_id: accepted (not rejected) but uncounted,
-        // exactly as today.
-        let packet = IngressPacket {
-            stimuli: vec![0.1, 0.2, 0.3],
-            ..Default::default()
-        };
-        let (_sink, stats, _diag, _health, _network) = drive_repeating(packet, 1, 1_000);
-        assert_eq!(stats.rejected_batches, 0);
-        assert_eq!(stats.accepted_batches, 0);
+        for batch_id in [Some(11), None] {
+            let packet = IngressPacket {
+                stimuli: vec![0.1, 0.2, 0.3],
+                batch_id,
+                ..Default::default()
+            };
+            let fixture = drive_repeating(packet, 1, 1_000);
+            fixture.assert_batches(u64::from(batch_id.is_some()), 0, batch_id);
+            fixture.assert_steps(1);
+            assert_eq!(fixture.state.stimuli, [0.1]);
+        }
     }
 
     #[test]
@@ -1930,23 +1804,20 @@ mod tests {
             batch_id: Some(13),
             ..Default::default()
         };
-        let (sink, stats, _diag, _health, _network) = drive_repeating(packet, 2, 1_000);
-        assert_eq!(stats.rejected_batches, 2);
-        assert_eq!(stats.accepted_batches, 0);
-        assert!(stats.last_valid_mask.is_none());
-        assert_eq!(sink.emitted.len(), 2);
+        let fixture = drive_repeating(packet, 2, 1_000);
+        fixture.assert_batches(0, 2, None);
+        fixture.assert_steps(2);
+        assert!(fixture.state.stats.last_valid_mask.is_none());
     }
 
     #[test]
     fn empty_input_is_accepted_and_ticks() {
         // Empty stimuli + None modulators (the stub default) is accepted and
         // ticks with zeroed stimuli; nothing is rejected.
-        let (sink, stats, _diag, health, _network) =
-            drive_repeating(IngressPacket::default(), 1, 1_000);
-        assert_eq!(stats.rejected_batches, 0);
-        assert_eq!(stats.accepted_batches, 0);
-        assert_eq!(sink.emitted.len(), 1);
-        assert!(health.snapshot().input_freshness.age_ms.is_none());
+        let fixture = drive_repeating(IngressPacket::default(), 1, 1_000);
+        fixture.assert_batches(0, 0, None);
+        fixture.assert_steps(1);
+        assert!(fixture.snapshot().input_freshness.age_ms.is_none());
     }
 
     /// Reproduces the reported #66 gap: a non-finite packet injected through the
@@ -1956,64 +1827,13 @@ mod tests {
     /// drained-packet gate must reject it, keep the daemon live, count it as a
     /// rejected batch, and never advance a successful tick for it.
     fn assert_direct_enqueue_non_finite_rejected(class: MessageClass, packet: IngressPacket) {
-        // Backend source contributes nothing this tick; the only non-finite
-        // data comes from the direct `enqueue`, exercising the path that never
-        // passed the backend-packet gate.
-        struct NoneSource;
-        impl StimulusSource for NoneSource {
-            fn next_ingress(&mut self) -> Result<Option<IngressPacket>> {
-                Ok(None)
-            }
-            fn initialize(&mut self, _model_path: Option<&str>) -> Result<()> {
-                Ok(())
-            }
-        }
-
-        let ingress = BoundedIngress::new(IngressConfig::default()).unwrap();
-        let health = HealthHandle::started(HealthLimits::default());
-        let mut source = NoneSource;
-        let mut sink = CollectingSpikeSink::new();
-        let mut network = SpikingNetwork::with_dimensions(2, 0, 2);
-        let mut stimuli = vec![0.0; 2];
-        let mut spike_buf = Vec::new();
-        let mut stats = RuntimeStats::default();
-        let mut diagnostics = TickDiagnostics::new(1_000);
-
-        // Inject directly through the SAME ingress handle passed to run_tick.
-        assert!(ingress.enqueue(class, packet).accepted());
-
-        run_tick_published(
-            &mut source,
-            &mut network,
-            &mut sink,
-            &mut stimuli,
-            &mut spike_buf,
-            &ingress,
-            &mut TickReport {
-                health: &health,
-                stats: &mut stats,
-                diagnostics: &mut diagnostics,
-            },
-        );
-
-        // Daemon stays live (not fatal) and the rejected input never drove
-        // network.step: no successful tick advanced and no spike batch emitted.
-        let snap = health.snapshot();
-        assert!(
-            snap.live,
-            "daemon must stay live after direct non-finite enqueue"
-        );
-        assert_eq!(stats.rejected_batches, 1);
-        assert_eq!(
-            stats.ticks, 0,
-            "rejected input must not advance a network tick"
-        );
-        // The early-return path still publishes counters to the health handle.
-        assert_eq!(snap.counters, RuntimeCounters::from(&stats));
-        assert_eq!(snap.counters.rejected_batches, 1);
-        assert!(sink.emitted.is_empty(), "no spike batch for rejected input");
-        // Held network state is untouched (modulators validated before decode).
-        assert_eq!(network.modulators, NeuroModulators::default());
+        let mut fixture = TickFixture::new(2, 1_000);
+        assert!(fixture.state.ingress.enqueue(class, packet).accepted());
+        fixture.tick(&mut NoneSource);
+        fixture.assert_batches(0, 1, None);
+        fixture.assert_steps(0);
+        assert_eq!(fixture.snapshot().counters.rejected_batches, 1);
+        assert_eq!(fixture.state.network.modulators, NeuroModulators::default());
     }
 
     #[test]
@@ -2032,13 +1852,11 @@ mod tests {
     #[test]
     fn direct_enqueue_non_finite_modulator_is_rejected_not_fatal() {
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_direct_enqueue_non_finite_rejected(
-                MessageClass::Reward,
-                IngressPacket {
-                    modulators: Some(vec![value, 0.0, 0.0, 0.0]),
-                    ..Default::default()
-                },
-            );
+            let packet = IngressPacket {
+                modulators: Some(vec![value, 0.0, 0.0, 0.0]),
+                ..Default::default()
+            };
+            assert_direct_enqueue_non_finite_rejected(MessageClass::Reward, packet);
         }
     }
 
@@ -2066,20 +1884,12 @@ mod tests {
 
     /// Backend yields nothing; each packet is injected with `enqueue` then one tick.
     fn drive_direct_enqueues(packets: Vec<IngressPacket>) -> TickFixture {
-        struct NoneSource;
-        impl StimulusSource for NoneSource {
-            fn next_ingress(&mut self) -> Result<Option<IngressPacket>> {
-                Ok(None)
-            }
-            fn initialize(&mut self, _model_path: Option<&str>) -> Result<()> {
-                Ok(())
-            }
-        }
         let mut fixture = TickFixture::new(1, 1_000);
         let mut source = NoneSource;
         for packet in packets {
             assert!(
                 fixture
+                    .state
                     .ingress
                     .enqueue(MessageClass::Sensory, packet)
                     .accepted()
@@ -2109,17 +1919,11 @@ mod tests {
         fixture.tick(&mut source);
         fixture.tick(&mut source);
 
-        assert_eq!(fixture.stats.rejected_batches, 1);
-        assert_eq!(fixture.stats.accepted_batches, 1);
-        assert_eq!(fixture.stats.last_batch_id, Some(2));
-        assert_eq!(fixture.stimuli, vec![0.25]);
+        fixture.assert_batches(1, 1, Some(2));
         // Backend-path rejection still steps; the next finite packet is decoded.
-        assert_eq!(fixture.stats.ticks, 2);
-        assert_eq!(fixture.sink.emitted.len(), 2);
-        assert!(
-            fixture.health.snapshot().input_freshness.age_ms.is_some(),
-            "finite packet after rejection must refresh input freshness"
-        );
+        fixture.assert_steps(2);
+        assert_eq!(fixture.state.stimuli, [0.25]);
+        assert!(fixture.snapshot().input_freshness.age_ms.is_some());
     }
 
     #[test]
@@ -2127,6 +1931,7 @@ mod tests {
         let mut fixture = TickFixture::new(1, 1_000);
         assert!(
             fixture
+                .state
                 .ingress
                 .enqueue(
                     MessageClass::Sensory,
@@ -2147,10 +1952,9 @@ mod tests {
         };
         fixture.tick(&mut source);
 
-        assert_eq!(fixture.stats.rejected_batches, 1);
-        assert_eq!(fixture.stats.ticks, 1);
-        assert_eq!(fixture.stimuli, vec![0.75]);
-        assert_eq!(fixture.sink.emitted.len(), 1);
+        fixture.assert_steps(1);
+        assert_eq!(fixture.state.stats.rejected_batches, 1);
+        assert_eq!(fixture.state.stimuli, [0.75]);
     }
 
     #[test]
@@ -2168,14 +1972,10 @@ mod tests {
             },
         ]);
 
-        assert_eq!(fixture.stats.rejected_batches, 1);
-        // `accepted_batches` / `last_batch_id` update on backend admit only.
-        assert_eq!(fixture.stats.accepted_batches, 0);
-        assert!(fixture.stats.last_batch_id.is_none());
-        assert_eq!(fixture.stats.ticks, 1);
-        assert_eq!(fixture.sink.emitted.len(), 1);
-        assert_eq!(fixture.stimuli, vec![0.5]);
-        assert!(fixture.health.snapshot().live);
+        // Only backend admission updates accepted_batches and last_batch_id.
+        fixture.assert_batches(0, 1, None);
+        fixture.assert_steps(1);
+        assert_eq!(fixture.state.stimuli, [0.5]);
     }
 
     #[test]
@@ -2202,37 +2002,20 @@ mod tests {
             }
         }
 
-        let ingress = BoundedIngress::new(IngressConfig::default()).unwrap();
-        let health = HealthHandle::started(HealthLimits::default());
+        let mut fixture = TickFixture::new(2, 10);
         let mut source = AlternatingNanSource { tick: 0 };
-        let mut sink = CollectingSpikeSink::new();
-        let mut network = SpikingNetwork::with_dimensions(2, 0, 2);
-        let mut stimuli = vec![0.0; 2];
-        let mut spike_buf = Vec::new();
-        let mut stats = RuntimeStats::default();
-        let mut diagnostics = TickDiagnostics::new(10);
-
         for _ in 0..25 {
-            run_tick(
-                &mut source,
-                &mut network,
-                &mut sink,
-                &mut stimuli,
-                &mut spike_buf,
-                &ingress,
-                &mut TickReport {
-                    health: &health,
-                    stats: &mut stats,
-                    diagnostics: &mut diagnostics,
-                },
-            );
+            fixture.tick(&mut source);
         }
 
+        let TickState {
+            stats, diagnostics, ..
+        } = fixture.state;
         assert_eq!(stats.rejected_batches, 25);
         assert_eq!(stats.accepted_batches, 0);
         // Same cadence as a fixed-index source (emit at 1, 11, 21).
         assert_interval_10_emission_pattern(&stats, &diagnostics);
-        assert!(health.snapshot().live);
+        assert!(fixture.state.health.snapshot().live);
     }
 
     #[test]
@@ -2252,21 +2035,10 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let (sink, stats, _diag, health, _network) = drive_repeating(packet, 3, 1_000);
-            assert_eq!(
-                stats.rejected_batches, 3,
-                "already-rejected non-finite must not double-count"
-            );
-            assert_eq!(stats.accepted_batches, 0);
-            // Dropping the packet is equivalent to skip/None: the loop continues
-            // on zero-filled stimuli (same as a rejected empty frame).
-            assert_eq!(stats.ticks, 3);
-            assert_eq!(sink.emitted.len(), 3);
-            assert!(health.snapshot().live);
-            assert!(
-                health.snapshot().input_freshness.age_ms.is_none(),
-                "already-rejected non-finite must not count as fresh ingress"
-            );
+            let fixture = drive_repeating(packet, 3, 1_000);
+            fixture.assert_batches(0, 3, None);
+            fixture.assert_steps(3);
+            assert!(fixture.snapshot().input_freshness.age_ms.is_none());
         }
     }
 
@@ -2278,14 +2050,11 @@ mod tests {
             batch_id: Some(5),
             ..Default::default()
         };
-        let (sink, stats, _diag, health, _network) = drive_repeating(packet, 2, 1_000);
-        assert_eq!(stats.rejected_batches, 2);
-        assert_eq!(stats.accepted_batches, 0);
-        assert_eq!(stats.ticks, 2);
-        assert_eq!(sink.emitted.len(), 2);
-        assert!(health.snapshot().live);
+        let fixture = drive_repeating(packet, 2, 1_000);
+        fixture.assert_batches(0, 2, None);
+        fixture.assert_steps(2);
         assert!(
-            health.snapshot().input_freshness.age_ms.is_some(),
+            fixture.snapshot().input_freshness.age_ms.is_some(),
             "finite rejected packets still refresh input freshness"
         );
     }
@@ -2349,47 +2118,23 @@ mod tests {
         );
     }
 
-    struct ScriptedStimulusSource {
-        packet: IngressPacket,
-    }
-
-    impl StimulusSource for ScriptedStimulusSource {
-        fn next_ingress(&mut self) -> Result<Option<IngressPacket>> {
-            Ok(Some(self.packet.clone()))
-        }
-
-        fn initialize(&mut self, _model_path: Option<&str>) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    fn tick_once(packet: IngressPacket, network: &mut SpikingNetwork) -> CollectingSpikeSink {
-        let mut source = ScriptedStimulusSource { packet };
-        let mut sink = CollectingSpikeSink::new();
-        let mut stimuli = vec![0.0; network.num_channels];
-        let mut spike_buf: Vec<crate::backend::SpikeEvent> = Vec::new();
-        run_tick_for_test(
-            &mut source,
-            network,
-            &mut sink,
-            &mut stimuli,
-            &mut spike_buf,
-        );
-        sink
+    fn tick_once(packet: IngressPacket, network: SpikingNetwork) -> SpikingNetwork {
+        let mut fixture = TickFixture::with_network(network, IngressConfig::default());
+        fixture.tick(&mut RepeatingSource { packet });
+        assert_eq!(fixture.sink.emitted.len(), 1);
+        fixture.state.network
     }
 
     #[test]
     fn tick_applies_neuromod_06_modulator_snapshot() {
-        let mut network = SpikingNetwork::with_dimensions(2, 1, 2);
+        let network = SpikingNetwork::with_dimensions(2, 1, 2);
         let packet = IngressPacket {
             stimuli: vec![0.0; 2],
             modulators: Some(vec![0.5, 0.25, 0.8, 0.1]),
             ..Default::default()
         };
 
-        let sink = tick_once(packet, &mut network);
-
-        assert_eq!(sink.emitted.len(), 1);
+        let network = tick_once(packet, network);
         assert_eq!(network.global_step, 1);
         assert_eq!(
             network.modulators,
@@ -2411,16 +2156,14 @@ mod tests {
 
     #[test]
     fn tick_defaults_modulators_when_ingress_omits_them() {
-        let mut network = SpikingNetwork::with_dimensions(2, 0, 2);
+        let network = SpikingNetwork::with_dimensions(2, 0, 2);
         let packet = IngressPacket {
             stimuli: vec![0.2, 0.3],
             modulators: None,
             ..Default::default()
         };
 
-        let sink = tick_once(packet, &mut network);
-
-        assert_eq!(sink.emitted.len(), 1);
+        let network = tick_once(packet, network);
         assert_eq!(network.modulators, NeuroModulators::default());
         assert!(
             network
@@ -2432,30 +2175,21 @@ mod tests {
 
     #[test]
     fn tick_loop_emits_one_batch_per_step() {
-        let mut network = SpikingNetwork::with_dimensions(2, 0, 2);
+        let network = SpikingNetwork::with_dimensions(2, 0, 2);
         let packet = IngressPacket {
             stimuli: vec![0.4, 0.1],
             modulators: Some(vec![0.0, 0.0, 0.0, 0.0]),
             ..Default::default()
         };
 
-        let mut source = ScriptedStimulusSource { packet };
-        let mut sink = CollectingSpikeSink::new();
-        let mut stimuli = vec![0.0; 2];
-        let mut spike_buf: Vec<crate::backend::SpikeEvent> = Vec::new();
-
+        let mut fixture = TickFixture::with_network(network, IngressConfig::default());
+        let mut source = RepeatingSource { packet };
         for _ in 0..3 {
-            run_tick_for_test(
-                &mut source,
-                &mut network,
-                &mut sink,
-                &mut stimuli,
-                &mut spike_buf,
-            );
+            fixture.tick(&mut source);
         }
 
-        assert_eq!(sink.emitted.len(), 3);
-        assert_eq!(network.global_step, 3);
+        assert_eq!(fixture.sink.emitted.len(), 3);
+        assert_eq!(fixture.state.network.global_step, 3);
     }
 
     #[test]
@@ -2495,9 +2229,15 @@ mod tests {
             assert!(health.snapshot().last_successful_tick_ms.is_some());
         }
         assert_eq!(sink.0, [vec![u16::MAX, 0, u16::MAX], vec![]]);
-        assert_eq!(stats.dropped_spikes, 3);
-        assert_eq!(stats.diagnostic_emissions, 1);
-        assert_eq!(stats.suppressed_diagnostics, 1);
+        assert_eq!(
+            stats,
+            RuntimeStats {
+                dropped_spikes: 3,
+                diagnostic_emissions: 1,
+                suppressed_diagnostics: 1,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
@@ -2523,12 +2263,11 @@ mod tests {
 
         let restored: SpikingNetwork =
             serde_json::from_value(json).expect("deserialize neuromod network");
-        assert_eq!(restored.num_channels, 2);
-        assert_eq!(restored.neurons.len(), 2);
-        assert_eq!(restored.iz_neurons.len(), 1);
+        assert_eq!(network_dimensions(&restored), (2, 1, 2));
         assert_eq!(restored.modulators, NeuroModulators::default());
         assert_eq!(restored.stdp_config, neuromod::RmStdpConfig::default());
-        assert_eq!(restored.neurons[0].eligibility.len(), 2);
+        let traces = &restored.neurons[0].eligibility;
+        assert_eq!(traces.len(), 2);
     }
 
     #[test]
@@ -2555,11 +2294,7 @@ mod tests {
     fn daemon_rejects_zero_ingress_capacity() {
         let mut cfg = sample_config();
         cfg.ingress.sensory_capacity = 0;
-        let err = match BrainstemDaemon::try_with_backend(cfg, BackendPair::stub()) {
-            Ok(_) => panic!("expected zero ingress capacity to fail"),
-            Err(err) => err,
-        };
-        let message = err.to_string();
+        let message = config_error(cfg);
         assert!(
             message.contains("sensory") && message.contains("capacity"),
             "unexpected error: {message}"
@@ -2613,132 +2348,70 @@ block_timeout_ms = 0
         );
         let cfg = DaemonConfig::load(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!(cfg.ingress.sensory_capacity, 2);
         assert_eq!(
-            cfg.ingress.sensory_policy,
-            crate::ingress::OverflowPolicy::DropOldest
+            cfg.ingress,
+            IngressConfig {
+                sensory_capacity: 2,
+                sensory_policy: OverflowPolicy::DropOldest,
+                reward_policy: OverflowPolicy::Coalesce,
+                control_policy: OverflowPolicy::BlockTimeout,
+                telemetry_policy: OverflowPolicy::Reject,
+                block_timeout_ms: 0,
+                ..Default::default()
+            }
         );
-        assert_eq!(
-            cfg.ingress.reward_policy,
-            crate::ingress::OverflowPolicy::Coalesce
-        );
-        assert_eq!(
-            cfg.ingress.control_policy,
-            crate::ingress::OverflowPolicy::BlockTimeout
-        );
-        assert_eq!(
-            cfg.ingress.telemetry_policy,
-            crate::ingress::OverflowPolicy::Reject
-        );
-        assert_eq!(cfg.ingress.block_timeout_ms, 0);
     }
 
     #[test]
     fn run_tick_drains_control_and_backend_sensory() {
-        use crate::backend::CollectingSpikeSink;
-        use crate::ingress::MessageClass;
-
-        let ingress = BoundedIngress::new(IngressConfig::tiny_fixture()).unwrap();
-        let _ = ingress.enqueue(
-            MessageClass::Control,
-            IngressPacket {
-                stimuli: vec![9.0],
-                modulators: None,
-                ..Default::default()
-            },
+        let mut fixture = tiny_tick_fixture();
+        let ingress = &fixture.state.ingress;
+        assert!(
+            ingress
+                .enqueue(MessageClass::Control, tagged_packet(9.0))
+                .accepted()
         );
+        let packet = IngressPacket {
+            stimuli: vec![0.1, 0.2],
+            modulators: Some(vec![0.5, 0.0, 0.0, 0.0]),
+            ..Default::default()
+        };
+        fixture.tick(&mut RepeatingSource { packet });
 
-        struct PacketSource;
-        impl StimulusSource for PacketSource {
-            fn next_ingress(&mut self) -> anyhow::Result<Option<IngressPacket>> {
-                Ok(Some(IngressPacket {
-                    stimuli: vec![0.1, 0.2],
-                    modulators: Some(vec![0.5, 0.0, 0.0, 0.0]),
-                    ..Default::default()
-                }))
-            }
-
-            fn initialize(&mut self, _model_path: Option<&str>) -> anyhow::Result<()> {
-                Ok(())
-            }
+        assert_eq!(fixture.state.stimuli, vec![0.1, 0.2]);
+        let metrics = fixture.state.ingress.metrics();
+        for class in MessageClass::ALL {
+            assert_eq!(metrics.class(class).depth, 0, "undrained {class:?} queue");
         }
+        fixture.assert_steps(1);
+    }
 
-        let mut source = PacketSource;
-        let mut sink = CollectingSpikeSink::new();
-        let mut network = SpikingNetwork::with_dimensions(2, 0, 2);
-        let mut stimuli = vec![0.0; 2];
-        let mut spike_buf: Vec<crate::backend::SpikeEvent> = Vec::new();
-        let health = HealthHandle::started(HealthLimits::default());
-        super::run_tick(
-            &mut source,
-            &mut network,
-            &mut sink,
-            &mut stimuli,
-            &mut spike_buf,
-            &ingress,
-            &mut super::TickReport {
-                health: &health,
-                stats: &mut RuntimeStats::default(),
-                diagnostics: &mut super::TickDiagnostics::default(),
-            },
-        );
-
-        assert_eq!(stimuli, vec![0.1, 0.2]);
-        assert_eq!(ingress.metrics().control.depth, 0);
-        assert_eq!(ingress.metrics().sensory.depth, 0);
-        assert_eq!(ingress.metrics().reward.depth, 0);
-        assert_eq!(sink.emitted.len(), 1);
+    fn tiny_tick_fixture() -> TickFixture {
+        TickFixture::with_network(
+            SpikingNetwork::with_dimensions(2, 0, 2),
+            IngressConfig::tiny_fixture(),
+        )
     }
 
     #[test]
     fn run_tick_skips_backend_none_without_evicting_sensory() {
-        use crate::backend::CollectingSpikeSink;
-        use crate::ingress::MessageClass;
-
-        let ingress = BoundedIngress::new(IngressConfig::tiny_fixture()).unwrap();
-        let _ = ingress.enqueue(
-            MessageClass::Sensory,
-            IngressPacket {
-                stimuli: vec![0.3, 0.4],
-                modulators: None,
-                ..Default::default()
-            },
+        let mut fixture = tiny_tick_fixture();
+        let packet = IngressPacket {
+            stimuli: vec![0.3, 0.4],
+            ..Default::default()
+        };
+        assert!(
+            fixture
+                .state
+                .ingress
+                .enqueue(MessageClass::Sensory, packet)
+                .accepted()
         );
+        fixture.tick(&mut NoneSource);
 
-        struct NoneSource;
-        impl StimulusSource for NoneSource {
-            fn next_ingress(&mut self) -> anyhow::Result<Option<IngressPacket>> {
-                Ok(None)
-            }
-
-            fn initialize(&mut self, _model_path: Option<&str>) -> anyhow::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut source = NoneSource;
-        let mut sink = CollectingSpikeSink::new();
-        let mut network = SpikingNetwork::with_dimensions(2, 0, 2);
-        let mut stimuli = vec![0.0; 2];
-        let mut spike_buf: Vec<crate::backend::SpikeEvent> = Vec::new();
-        let health = HealthHandle::started(HealthLimits::default());
-        super::run_tick(
-            &mut source,
-            &mut network,
-            &mut sink,
-            &mut stimuli,
-            &mut spike_buf,
-            &ingress,
-            &mut super::TickReport {
-                health: &health,
-                stats: &mut RuntimeStats::default(),
-                diagnostics: &mut super::TickDiagnostics::default(),
-            },
-        );
-
-        assert_eq!(stimuli, vec![0.3, 0.4]);
-        assert_eq!(ingress.metrics().sensory.depth, 0);
-        assert_eq!(sink.emitted.len(), 1);
+        assert_eq!(fixture.state.stimuli, vec![0.3, 0.4]);
+        assert_eq!(fixture.state.ingress.metrics().sensory.depth, 0);
+        assert_eq!(fixture.sink.emitted.len(), 1);
     }
 
     // ── Scheduler-skip accounting (issue #71) ────────────────────────────────
@@ -2746,18 +2419,15 @@ block_timeout_ms = 0
     #[test]
     fn skipped_slots_counts_dropped_periods_between_consumed_ticks() {
         let period = Duration::from_millis(10);
-        // First consumed tick / identical instants: no gap, nothing dropped.
-        assert_eq!(skipped_slots(Duration::ZERO, period), 0);
-        // On-time cadence and Tokio's in-tolerance catch-up bursts produce
-        // one-period gaps: the consumed slot ran, nothing was dropped.
-        assert_eq!(skipped_slots(period, period), 0);
-        // A k-period gap means k - 1 slots were dropped (the last one ran).
-        assert_eq!(skipped_slots(period * 4, period), 3);
-        // Fractional gaps floor to whole dropped periods.
-        assert_eq!(
-            skipped_slots(period * 3 + Duration::from_millis(5), period),
-            2
-        );
+        for (gap, skipped) in [
+            (Duration::ZERO, 0),
+            (period, 0),
+            (period * 4, 3),
+            // Fractional gaps floor to whole periods.
+            (period * 3 + Duration::from_millis(5), 2),
+        ] {
+            assert_eq!(skipped_slots(gap, period), skipped, "gap {gap:?}");
+        }
         // A zero-length period cannot define slots and must not divide by zero.
         assert_eq!(skipped_slots(period, Duration::ZERO), 0);
     }
@@ -2777,17 +2447,14 @@ block_timeout_ms = 0
         let period = Duration::from_millis(10);
         let start = time::Instant::now();
         let mut tracker = SkipTracker::new(period);
-        // First observation has no predecessor.
-        assert_eq!(tracker.observe(start), 0);
-        // On-time cadence: consecutive one-period gaps count nothing.
-        assert_eq!(tracker.observe(start + period), 0);
-        assert_eq!(tracker.observe(start + period * 2), 0);
-        // A stall jumping four periods dropped three scheduler slots.
-        assert_eq!(tracker.observe(start + period * 6), 3);
-        // Recovery is immediate; there is no catch-up debt to burn off.
-        assert_eq!(tracker.observe(start + period * 7), 0);
-        // Non-monotonic input counts nothing (defensive; Instant is monotonic).
-        assert_eq!(tracker.observe(start), 0);
+        // Two on-time ticks, a four-period stall, recovery, then a backwards instant.
+        for (slot, skipped) in [(0, 0), (1, 0), (2, 0), (6, 3), (7, 0), (0, 0)] {
+            assert_eq!(
+                tracker.observe(start + period * slot),
+                skipped,
+                "slot {slot}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2887,26 +2554,27 @@ block_timeout_ms = 0
         for _ in 0..22 {
             record_scheduler_skips(1, &mut stats, &mut diagnostics);
         }
-        assert_eq!(stats.ticks_skipped, 30);
         assert_interval_10_emission_pattern(&stats, &diagnostics);
 
-        // Unrelated counters are untouched.
-        assert_eq!(stats.ticks, 0);
-        assert_eq!(stats.rejected_batches, 0);
-        assert_eq!(stats.receive_errors, 0);
-        assert_eq!(stats.emit_errors, 0);
-        assert_eq!(stats.dropped_spikes, 0);
+        // Skipping slots must leave every unrelated counter untouched.
+        assert_eq!(
+            stats,
+            RuntimeStats {
+                ticks_skipped: 30,
+                diagnostic_emissions: 3,
+                suppressed_diagnostics: 22,
+                ..Default::default()
+            }
+        );
 
         // The published snapshot carries the same cumulative count; skips are
         // observability only, not a readiness/phase transition.
-        health.apply(HealthEvent::CountersPublished(RuntimeCounters::from(
-            &stats,
-        )));
+        let counters = RuntimeCounters::from(&stats);
+        health.apply(HealthEvent::CountersPublished(counters));
         let snap = health.snapshot();
+        assert_eq!(snap.counters, counters);
         assert_eq!(snap.counters.ticks_skipped, 30);
-        assert_eq!(snap.counters, RuntimeCounters::from(&stats));
-        assert!(snap.live);
-        assert!(snap.fatal.is_none());
+        assert!(snap.live && snap.fatal.is_none());
     }
 
     #[test]
