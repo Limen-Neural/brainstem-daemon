@@ -11,7 +11,7 @@
 #
 # Derived from .github/workflows (ci.yml); installs only what CI needs:
 #   - apt: build-essential, pkg-config, libzmq3-dev (ci.yml, corpus-ipc feature), curl, ca-certificates
-#   - Rust 1.98.1 (+rustfmt, clippy) [default]
+#   - Rust 1.99.0 (+rustfmt, clippy) [default]
 #   - cargo fetch --locked
 #
 # It ends with a dependency fetch, not a build or test run.
@@ -56,9 +56,9 @@ if ! command -v rustup >/dev/null 2>&1; then
   rm -f "$rustup_installer"
   trap - EXIT
 fi
-# rust-toolchain.toml, Cargo.toml rust-version and ci.yml pin 1.98.1.
-rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
-rustup default 1.98.1
+# rust-toolchain.toml, Cargo.toml rust-version and ci.yml pin 1.99.0.
+rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+rustup default 1.99.0
 
 # --- Prefetch crates (no build, no tests) ---
 cargo fetch --locked
