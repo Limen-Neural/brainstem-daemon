@@ -1,1 +1,3 @@
 tests/fixtures/live/snn_model.json -text
+
+.cursor/*.sh text eol=lf
