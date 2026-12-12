@@ -974,23 +974,13 @@ fn run_tick_published(
         .apply(HealthEvent::CountersPublished(counters));
 }
 
-fn run_tick(
+fn receive_backend_packet(
     source: &mut dyn StimulusSource,
-    network: &mut SpikingNetwork,
-    sink: &mut dyn SpikeSink,
-    stimuli: &mut [f32],
-    spike_buf: &mut Vec<LocalSpikeEvent>,
-    ingress: &BoundedIngress,
-    report: &mut TickReport<'_>,
-) {
-    let TickReport {
-        health,
-        stats,
-        diagnostics,
-    } = report;
-    let backend_packet = match source.next_ingress() {
-        Ok(Some(p)) => Some(p),
-        Ok(None) => None,
+    stats: &mut RuntimeStats,
+    diagnostics: &mut TickDiagnostics,
+) -> Option<IngressPacket> {
+    match source.next_ingress() {
+        Ok(packet) => packet,
         Err(e) => {
             stats.receive_errors = stats.receive_errors.saturating_add(1);
             stats.rejected_batches += 1;
@@ -1010,7 +1000,24 @@ fn run_tick(
             }
             None
         }
-    };
+    }
+}
+
+fn run_tick(
+    source: &mut dyn StimulusSource,
+    network: &mut SpikingNetwork,
+    sink: &mut dyn SpikeSink,
+    stimuli: &mut [f32],
+    spike_buf: &mut Vec<LocalSpikeEvent>,
+    ingress: &BoundedIngress,
+    report: &mut TickReport<'_>,
+) {
+    let TickReport {
+        health,
+        stats,
+        diagnostics,
+    } = report;
+    let backend_packet = receive_backend_packet(source, stats, diagnostics);
 
     // Fail-closed finite gate: a live packet carrying any non-finite stimulus
     // or modulator (NaN/+/-Inf) is rejected and counted here, before it can
@@ -1084,47 +1091,27 @@ fn run_tick(
         }
     };
     stats.ticks += 1;
+    publish_spike_batch(&spike_ids, spike_buf, sink, report);
+}
 
+fn publish_spike_batch(
+    spike_ids: &[usize],
+    spike_buf: &mut Vec<LocalSpikeEvent>,
+    sink: &mut dyn SpikeSink,
+    report: &mut TickReport<'_>,
+) {
     // Single timestamp for both per-spike time and batch metadata (keeps them consistent).
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let tick = now.as_millis() as u64;
-
-    spike_buf.clear();
-    let mut dropped = 0usize;
-    for &idx in &spike_ids {
-        match u16::try_from(idx) {
-            Ok(channel) => {
-                spike_buf.push(LocalSpikeEvent {
-                    channel,
-                    time: (tick & (u32::MAX as u64)) as u32,
-                    strength: 1.0,
-                });
-            }
-            Err(_) => {
-                dropped += 1;
-            }
-        }
-    }
+    let dropped = prepare_spike_batch(spike_ids, spike_buf, now);
+    let TickReport {
+        health,
+        stats,
+        diagnostics,
+    } = report;
     if dropped > 0 {
-        stats.dropped_spikes = stats.dropped_spikes.saturating_add(dropped as u64);
-        let msg = "dropped spikes with out-of-range IDs";
-        let now = time::Instant::now();
-        match diagnostics.dropped.record(msg, now) {
-            Some(suppressed) => {
-                stats.diagnostic_emissions = stats.diagnostic_emissions.saturating_add(1);
-                warn!(
-                    dropped_this_tick = dropped,
-                    total_dropped_spikes = stats.dropped_spikes,
-                    suppressed,
-                    "{msg} (network may be larger than u16)"
-                );
-            }
-            None => {
-                stats.suppressed_diagnostics = stats.suppressed_diagnostics.saturating_add(1);
-            }
-        }
+        record_dropped_spikes(dropped, stats, &mut diagnostics.dropped);
     }
 
     if spike_buf.is_empty() && !spike_ids.is_empty() {
@@ -1162,6 +1149,48 @@ fn run_tick(
         return;
     }
     health.apply(HealthEvent::TickSucceeded);
+}
+
+fn prepare_spike_batch(
+    spike_ids: &[usize],
+    spike_buf: &mut Vec<LocalSpikeEvent>,
+    batch_time: Duration,
+) -> usize {
+    let time = batch_time.as_millis() as u32;
+    spike_buf.clear();
+    for &id in spike_ids {
+        if let Ok(channel) = u16::try_from(id) {
+            spike_buf.push(LocalSpikeEvent {
+                channel,
+                time,
+                strength: 1.0,
+            });
+        }
+    }
+    spike_ids.len() - spike_buf.len()
+}
+
+fn record_dropped_spikes(
+    dropped: usize,
+    stats: &mut RuntimeStats,
+    limiter: &mut OccurrenceLimiter,
+) {
+    stats.dropped_spikes = stats.dropped_spikes.saturating_add(dropped as u64);
+    let msg = "dropped spikes with out-of-range IDs";
+    match limiter.record(msg, time::Instant::now()) {
+        Some(suppressed) => {
+            stats.diagnostic_emissions = stats.diagnostic_emissions.saturating_add(1);
+            warn!(
+                dropped_this_tick = dropped,
+                total_dropped_spikes = stats.dropped_spikes,
+                suppressed,
+                "{msg} (network may be larger than u16)"
+            );
+        }
+        None => {
+            stats.suppressed_diagnostics = stats.suppressed_diagnostics.saturating_add(1);
+        }
+    }
 }
 
 /// Observe drained in-band control/safety envelopes.
@@ -2426,6 +2455,48 @@ mod tests {
 
         assert_eq!(sink.emitted.len(), 3);
         assert_eq!(network.global_step, 3);
+    }
+
+    #[test]
+    fn publish_distinguishes_empty_mixed_and_all_dropped_batches() {
+        #[derive(Default)]
+        struct TimestampedSink(Vec<Vec<u16>>);
+        impl SpikeSink for TimestampedSink {
+            fn emit(&mut self, spikes: &[LocalSpikeEvent], batch_time: Duration) -> Result<()> {
+                for spike in spikes {
+                    assert_eq!(spike.time, batch_time.as_millis() as u32);
+                    assert_eq!(spike.strength, 1.0);
+                }
+                self.0.push(spikes.iter().map(|s| s.channel).collect());
+                Ok(())
+            }
+        }
+
+        let health = HealthHandle::started(HealthLimits::default());
+        let mut stats = RuntimeStats::default();
+        let mut diagnostics = TickDiagnostics::new(10);
+        let mut sink = TimestampedSink::default();
+        let mut buf = Vec::new();
+        let invalid = usize::from(u16::MAX) + 1;
+        // The first tick succeeds without publishing; changes in the number
+        // dropped on the second tick must not reset the limiter identity.
+        for ids in [&[invalid, invalid][..], &[65535, invalid, 0, 65535], &[]] {
+            publish_spike_batch(
+                ids,
+                &mut buf,
+                &mut sink,
+                &mut TickReport {
+                    health: &health,
+                    stats: &mut stats,
+                    diagnostics: &mut diagnostics,
+                },
+            );
+            assert!(health.snapshot().last_successful_tick_ms.is_some());
+        }
+        assert_eq!(sink.0, [vec![u16::MAX, 0, u16::MAX], vec![]]);
+        assert_eq!(stats.dropped_spikes, 3);
+        assert_eq!(stats.diagnostic_emissions, 1);
+        assert_eq!(stats.suppressed_diagnostics, 1);
     }
 
     #[test]
