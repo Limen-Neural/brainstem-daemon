@@ -8,6 +8,7 @@ description = "Headless spiking-neural-network runtime: inference, telemetry, an
 authors = ["Raul Cardenas Montoya <montoyaraul34@gmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Limen-Neural/brainstem-daemon"
+homepage = "https://github.com/Limen-Neural/brainstem-daemon"
 documentation = "https://docs.rs/brainstem-daemon"
 readme = "README.md"
 keywords = ["snn", "neuromorphic", "spiking", "daemon", "inference"]

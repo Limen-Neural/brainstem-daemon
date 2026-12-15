@@ -12,7 +12,10 @@ only. See [`docs/ci.md`](docs/ci.md).
 
 The manifest's `rust-version` (Rust **1.88.0**) must be at or below the
 development toolchain (Rust **1.100.1**). Keep the development pin aligned
-in `rust-toolchain.toml`, regular CI jobs, `Dockerfile`, and the Devin blueprint.
+in `rust-toolchain.toml`, regular CI jobs, `Dockerfile`, `.devin/blueprint.yaml`,
+and `.github/scripts/qualify-package.py`. Update the pins documented in
+`README.md`, `AGENTS.md`, `docs/ci.md`, and this file alongside their
+corresponding toolchain changes. Run the checklist below on the development pin.
 
 When changing the minimum version, align the CI MSRV job and the archive
 job's MSRV installation with the manifest. Verify locked checks and tests

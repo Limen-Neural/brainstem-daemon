@@ -12,7 +12,7 @@
 //! LIF-only Distill JSON checkpoint. Sidecars containing `output_weights`
 //! (including `null`) and FPGA `.mem` images are unsupported. Choose
 //! [`RuntimeMode::Simulation`] explicitly to step a blank network. The 0.3.0
-//! dependency contract uses `neuromod` 0.7.x and the optional `corpus-ipc` 0.2.x
+//! dependency contract uses `neuromod` 0.8.x and the optional `corpus-ipc` 0.2.x
 //! wire types (tested with 0.2.1).
 //!
 //! A bounded stub simulation needs no sockets, model file, or async executor:

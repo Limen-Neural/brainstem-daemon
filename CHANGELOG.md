@@ -12,11 +12,6 @@ found no `brainstem-daemon` entry; the historical versions below describe
 repository changes, not crates.io releases. Add a release date only after
 publication is verified. See the [archive qualification procedure](https://github.com/Limen-Neural/brainstem-daemon/blob/main/docs/ci.md#cargo-archive-release-qualification).
 
-### Compatibility
-
-- Qualify Rust **1.88.0** with registry `neuromod` **0.8.0**.
-- Use Rust **1.100.1** for development and regular CI.
-
 ### Added
 
 - Runtime counters (`ticks`, accepted/rejected batches, receive/emit errors,
@@ -131,13 +126,14 @@ publication is verified. See the [archive qualification procedure](https://githu
   frames remain compatible; `BackendError` gains a `Protocol` variant that
   this crate does not match exhaustively, and upstream `thiserror` moves to
   2.x. No tick-path logic or cadence changes (LIM-1563, #106).
-- Pin Rust **1.99.0** across the manifest, toolchain, and CI (#98, #104).
+- Use Rust **1.100.1** for development and regular CI. Verify the
+  **1.88.0** minimum with locked CI checks and extracted archive builds (#108).
   The checkout applies alignment flags for the static ZeroMQ build on
   documented Unix targets. External Cargo roots must supply those flags
   themselves when building the optional backend; see the
   [backend feature table](https://github.com/Limen-Neural/brainstem-daemon#backends).
-- Use registry `neuromod` **0.7.0** (Cargo range `>=0.7.0, <0.8.0`; locked
-  to 0.7.0). The `SpikingNetwork::step` signature is unchanged, errors
+- Use registry `neuromod` **0.8.0** (Cargo range `>=0.8.0, <0.9.0`; locked
+  to 0.8.0). The `SpikingNetwork::step` signature is unchanged, errors
   are handled without matching individual variants, and the self-describing
   `stdp_config` / `eligibility` checkpoint shape remains supported
   (#95, LIM-1509, LIM-1538).
