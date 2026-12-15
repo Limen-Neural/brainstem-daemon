@@ -80,10 +80,9 @@ shows how to check the candidate archive before any publication.
 
 ## Building
 
-Use the pinned **Rust 1.99.0** toolchain. The minimum version is synchronized
-across `rust-toolchain.toml` `channel`, `Cargo.toml` `rust-version`,
-`.github/workflows/ci.yml` `toolchain:`, and `Dockerfile` `FROM rust:`
-(see the [MSRV pin rule](https://github.com/Limen-Neural/brainstem-daemon/blob/main/REVIEW.md#msrv-pin-rule)).
+Use the pinned **Rust 1.100.1** development toolchain. The minimum supported
+version is **Rust 1.88.0** for the default backend on Linux, macOS, and Windows,
+and for the optional `corpus-ipc` backend on Linux.
 crates.io `corpus-ipc` 0.2.1 declares Rust 1.85, which this compiler accepts.
 
 ```bash
@@ -322,7 +321,7 @@ validate nonblank expected weights
         ↓
 record provenance/hash/model identity
         ↓
-construct/restore runtime `neuromod` 0.7.0 network (freeze R-STDP `reward_lr`)
+construct/restore runtime `neuromod` 0.8.0 network (freeze R-STDP `reward_lr`)
         ↓
 ONLY THEN start live ticks
 ```
@@ -336,7 +335,7 @@ Live mode never falls back to `with_dimensions()` after a failed load. A success
 
 The supported format is a nonblank LIF-only Distill JSON sidecar
 (`source = "spikenaut_julia"`, `izh_count = 0`) with no `output_weights`
-key. `neuromod` 0.7.0 has no Distill readout matrix, so a sidecar that
+key. `neuromod` 0.8.0 has no Distill readout matrix, so a sidecar that
 contains that key is rejected rather than losing its readout. The previously
 documented Hugging Face `dataset/merged_v2/snn_model.json` export contained
 that key and cannot restore. No externally published checkpoint is currently
@@ -359,7 +358,7 @@ tick, spike output, and shutdown through the library. The packaged CLI gate
 separately checks live start, `/readyz`, and graceful exit. The default CLI's
 stub backend supplies no external input and discards spike output.
 
-Live restore copies LIF weights, membrane, `last_spike`, `decay_rate`, and `threshold` (also seeding `base_threshold`) and sets `RmStdpConfig.reward_lr = 0` so dopamine-gated R-STDP cannot retrain the Distill matrix. `neuromod` 0.7.0 `SpikingNetwork::step` still assigns `decay_rate` from acetylcholine, blends `threshold` toward `0.05..=0.50`, and L1-renormalizes rows whose weights already sum above `1e-6`. Those are engine contracts; this crate does not fork `step`.
+Live restore copies LIF weights, membrane, `last_spike`, `decay_rate`, and `threshold` (also seeding `base_threshold`) and sets `RmStdpConfig.reward_lr = 0` so dopamine-gated R-STDP cannot retrain the Distill matrix. `neuromod` 0.8.0 `SpikingNetwork::step` still assigns `decay_rate` from acetylcholine, blends `threshold` toward `0.05..=0.50`, and L1-renormalizes rows whose weights already sum above `1e-6`. Those are engine contracts; this crate does not fork `step`.
 
 ### Usefulness experiment
 
@@ -534,7 +533,7 @@ restorecon -Rv ~/.config/soma
 
 ### Integration contracts
 
-- **`neuromod`** — crates.io **0.7.0** (`neuromod = "0.7.0"`; Cargo's pre-1.0 range stays on 0.7.z). Live mode restores Distill sidecar LIF weights/state into this crate's `SpikingNetwork` (no in-tree fork of `stdp_config` / per-LIF `eligibility`) and then drives `SpikingNetwork::step` on every tick (`step` remains the thread-local RNG wrapper; `step_with_rng` is unused here). Simulation mode constructs a blank network from configured dimensions. The optional 4-float ingress tail is dopamine, serotonin, acetylcholine, norepinephrine (`cortisol` / `tempo` / `aux_dopamine` are gone).
+- **`neuromod`** — crates.io **0.8.0** (`neuromod = "0.8.0"`; Cargo's pre-1.0 range stays on 0.8.z). Live mode restores Distill sidecar LIF weights/state into this crate's `SpikingNetwork` (no in-tree fork of `stdp_config` / per-LIF `eligibility`) and then drives `SpikingNetwork::step` on every tick (`step` remains the thread-local RNG wrapper; `step_with_rng` is unused here). Simulation mode constructs a blank network from configured dimensions. The optional 4-float ingress tail is dopamine, serotonin, acetylcholine, norepinephrine (`cortisol` / `tempo` / `aux_dopamine` are gone).
 - **Checkpoints:** the daemon restores supported Distill sidecars. Model
   training and FPGA export are outside this crate.
 - **I/O:** with the optional ZeroMQ backend, external producers send

@@ -12,6 +12,11 @@ found no `brainstem-daemon` entry; the historical versions below describe
 repository changes, not crates.io releases. Add a release date only after
 publication is verified. See the [archive qualification procedure](https://github.com/Limen-Neural/brainstem-daemon/blob/main/docs/ci.md#cargo-archive-release-qualification).
 
+### Compatibility
+
+- Qualify Rust **1.88.0** with registry `neuromod` **0.8.0**.
+- Use Rust **1.100.1** for development and regular CI.
+
 ### Added
 
 - Runtime counters (`ticks`, accepted/rejected batches, receive/emit errors,

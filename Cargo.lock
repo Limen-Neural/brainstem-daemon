@@ -512,9 +512,9 @@ dependencies = [
 
 [[package]]
 name = "neuromod"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24e8c6418345bd055f33bfb45d90cdb98f3caad2fd16c62b43fca6d91c1182d0"
+checksum = "b631e8753edb47009a5da2780c8fc20d393ff225cc7c60ded442c4daa49473ad"
 dependencies = [
  "rand",
  "serde",

@@ -10,18 +10,14 @@ only. See [`docs/ci.md`](docs/ci.md).
 
 ## MSRV pin rule
 
-`Cargo.toml` `rust-version`, `rust-toolchain.toml` `channel`, and every
-`toolchain:` string in `.github/workflows/ci.yml` must stay **identical**
-(currently **1.99.0**). `Dockerfile` `FROM rust:` tags and
-`.devin/blueprint.yaml` rustup pins must match too.
+The manifest's `rust-version` (Rust **1.88.0**) must be at or below the
+development toolchain (Rust **1.100.1**). Keep the development pin aligned
+in `rust-toolchain.toml`, regular CI jobs, `Dockerfile`, and the Devin blueprint.
 
-To bump MSRV:
-
-1. Set the new version in `Cargo.toml`, `rust-toolchain.toml`, `ci.yml`,
-   `Dockerfile`, `.devin/blueprint.yaml`, `README.md`, `AGENTS.md`,
-   `docs/ci.md`, and `.github/scripts/qualify-package.py`.
-2. Run the mandatory stub commands below on that toolchain.
-3. Do not bump only one pin.
+When changing the minimum version, align the CI MSRV job and the archive
+job's MSRV installation with the manifest. Verify locked checks and tests
+on Linux, macOS, and Windows with default features, plus Linux with
+`corpus-ipc`. The archive gate also builds the extracted package on the MSRV.
 
 ## When to run
 
@@ -36,8 +32,8 @@ and does **not** need `libzmq`.
 
 The optional `corpus-ipc` feature (same as `--all-features` today) compiles
 ZeroMQ via `zmq-sys` / `zeromq-src` (needs a C++ compiler). Install
-`libzmq3-dev` on Debian/Ubuntu if you prefer a system library. The crate
-pin is **Rust 1.99.0**. crates.io `corpus-ipc` 0.2.1 declares Rust 1.85,
+`libzmq3-dev` on Debian/Ubuntu if you prefer a system library. The development
+checks use **Rust 1.100.1**. crates.io `corpus-ipc` 0.2.1 declares Rust 1.85,
 which this toolchain satisfies, so these commands do not need
 `--ignore-rust-version`.
 
