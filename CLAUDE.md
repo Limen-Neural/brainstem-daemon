@@ -9,7 +9,7 @@ toolchain pin rule are in `AGENTS.md` (imported above); do not duplicate them he
 
 Run the commands in [REVIEW.md](REVIEW.md) from the repository root.
 The [CI matrix](docs/ci.md) lists the supported runner and feature combinations.
-On PowerShell, set compiler overrides with `$env:CC='gcc'` and `$env:CXX='g++'`.
+If a `--all-features` build cannot find a C++ standard-library header on PowerShell, set `$env:CC='gcc'` and `$env:CXX='g++'`.
 
 ## Architecture map
 

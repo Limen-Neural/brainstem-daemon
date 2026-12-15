@@ -79,7 +79,7 @@ publication is verified. See the [archive qualification procedure](https://githu
   in the package.
 - Tick-loop regression tests for modulator snapshots, default ingress
   fallback, and the `SpikingNetwork` serde contract (`stdp_config` /
-  `eligibility`) used by the current `neuromod` 0.7 engine.
+  `eligibility`) used by the current `neuromod` 0.8.0 engine.
 - GitHub Actions CI matrix: stub build/test/clippy on Linux, macOS, and
   Windows; rustfmt and optional `corpus-ipc` / libzmq jobs on Linux only
   (`docs/ci.md`).
@@ -192,7 +192,7 @@ publication is verified. See the [archive qualification procedure](https://githu
   non-finite packet that surfaces only on the **drained** path (for example
   public `enqueue` / `try_enqueue`) skips `network.step` and spike emission
   for that tick while the daemon stays live.
-- Live restore rejects Distill values that are finite as `f64` but overflow `f32`, and requires Distill `source = "spikenaut_julia"`. The binary restores once before sockets and reuses that network for the tick loop. Live mode sets `RmStdpConfig.reward_lr = 0` so dopamine-gated R-STDP cannot retrain Distill weights; `neuromod` 0.7.0 `step` still owns decay/threshold/L1-renorm as engine contracts.
+- Live restore rejects Distill values that are finite as `f64` but overflow `f32`, and requires Distill `source = "spikenaut_julia"`. The binary restores once before sockets and reuses that network for the tick loop. Live mode sets `RmStdpConfig.reward_lr = 0` so dopamine-gated R-STDP cannot retrain Distill weights; `neuromod` 0.8.0 `step` still owns decay/threshold/L1-renorm as engine contracts.
 - Removed unconditional dependency on `corpus-ipc` git crate and system `libzmq` for core builds and tests.
 
 ## [0.1.2] - 2026-04-22 (repository history)
