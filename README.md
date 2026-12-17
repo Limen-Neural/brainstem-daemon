@@ -1,5 +1,6 @@
 # Brainstem Daemon
 
+[![crates.io](https://img.shields.io/crates/v/brainstem-daemon)](https://crates.io/crates/brainstem-daemon)
 [![CI](https://github.com/Limen-Neural/brainstem-daemon/actions/workflows/ci.yml/badge.svg)](https://github.com/Limen-Neural/brainstem-daemon/actions/workflows/ci.yml)
 [![Codecov](https://codecov.io/gh/Limen-Neural/brainstem-daemon/branch/main/graph/badge.svg)](https://codecov.io/gh/Limen-Neural/brainstem-daemon)
 [![CodeRabbit reviews](https://img.shields.io/coderabbit/prs/github/Limen-Neural/brainstem-daemon)](https://github.com/Limen-Neural/brainstem-daemon/pulls?q=is%3Apr+reviewed-by%3Aapp%2Fcoderabbitai)
@@ -45,29 +46,23 @@ exercises this boundary without checking out a separate producer.
 
 ## Install
 
-**0.3.0 is a release candidate.** Until crates.io publication is verified,
-build or install from this checkout. No earlier crates.io release under the
-`brainstem-daemon` name is documented.
+[Brainstem Daemon 0.3.0](https://crates.io/crates/brainstem-daemon/0.3.0) is the first public release. Install the default binary with:
 
 ```bash
-git clone --depth 1 https://github.com/Limen-Neural/brainstem-daemon.git
-cd brainstem-daemon
-
-# Run from source after saving the configuration below.
-cargo run --locked -- --config daemon.toml
-
-# Or install the binary from the checkout (choose one backend).
-cargo install --locked --path .
-# Optional: build the ZeroMQ backend instead (requires a C/C++ toolchain).
-cargo install --locked --path . --features corpus-ipc
+cargo install brainstem-daemon --version 0.3.0 --locked
 ```
 
-For a separate Rust project with this repository checked out beside it, add
-one of these lines under `[dependencies]`:
+For ZeroMQ, follow the compiler guidance under [Backends](#backends) before installing:
+
+```bash
+cargo install brainstem-daemon --version 0.3.0 --locked --features corpus-ipc
+```
+
+For a Rust library consumer, add this under `[dependencies]`:
 
 ```toml
-brainstem-daemon = { path = "../brainstem-daemon" }
-# Optional instead: brainstem-daemon = { path = "../brainstem-daemon", features = ["corpus-ipc"] }
+brainstem-daemon = "0.3.0"
+# With ZeroMQ: brainstem-daemon = { version = "0.3.0", features = ["corpus-ipc"] }
 ```
 
 A checkout build or `cargo install --path .` uses the package's

@@ -5,12 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] (pending publication)
+## [0.3.0] - 2026-12-17
 
-The in-tree library and binary candidate is **0.3.0**. The registry audit
-found no `brainstem-daemon` entry; the historical versions below describe
-repository changes, not crates.io releases. Add a release date only after
-publication is verified. See the [archive qualification procedure](https://github.com/Limen-Neural/brainstem-daemon/blob/main/docs/ci.md#cargo-archive-release-qualification).
+First public release. [crates.io package](https://crates.io/crates/brainstem-daemon/0.3.0) · [GitHub release](https://github.com/Limen-Neural/brainstem-daemon/releases/tag/v0.3.0)
 
 ### Added
 
