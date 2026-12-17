@@ -1,5 +1,6 @@
 # Brainstem Daemon
 
+[![crates.io](https://img.shields.io/crates/v/brainstem-daemon)](https://crates.io/crates/brainstem-daemon)
 [![CI](https://github.com/Limen-Neural/brainstem-daemon/actions/workflows/ci.yml/badge.svg)](https://github.com/Limen-Neural/brainstem-daemon/actions/workflows/ci.yml)
 [![Codecov](https://codecov.io/gh/Limen-Neural/brainstem-daemon/branch/main/graph/badge.svg)](https://codecov.io/gh/Limen-Neural/brainstem-daemon)
 [![CodeRabbit reviews](https://img.shields.io/coderabbit/prs/github/Limen-Neural/brainstem-daemon)](https://github.com/Limen-Neural/brainstem-daemon/pulls?q=is%3Apr+reviewed-by%3Aapp%2Fcoderabbitai)
