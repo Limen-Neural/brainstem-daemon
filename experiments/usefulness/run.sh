@@ -9,7 +9,7 @@ set -euo pipefail
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT" || exit 1
 EXP=experiments/usefulness
-TOOLCHAIN=1.99.0
+TOOLCHAIN=1.100.1
 R_INPROCESS=${R_INPROCESS:-5}
 R_TRANSPORT=${R_TRANSPORT:-3}
 

@@ -38,9 +38,11 @@ impl FakeClock {
 
     pub fn advance(&self, duration: Duration) {
         let add = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        // fetch_update is the equivalent API available on Rust 1.88.
+        #[allow(deprecated)]
         let _ = self
             .offset_nanos
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 Some(current.saturating_add(add))
             });
     }

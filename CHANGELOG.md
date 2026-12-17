@@ -79,7 +79,7 @@ publication is verified. See the [archive qualification procedure](https://githu
   in the package.
 - Tick-loop regression tests for modulator snapshots, default ingress
   fallback, and the `SpikingNetwork` serde contract (`stdp_config` /
-  `eligibility`) used by the current `neuromod` 0.7 engine.
+  `eligibility`) used by the current `neuromod` 0.8.0 engine.
 - GitHub Actions CI matrix: stub build/test/clippy on Linux, macOS, and
   Windows; rustfmt and optional `corpus-ipc` / libzmq jobs on Linux only
   (`docs/ci.md`).
@@ -126,13 +126,14 @@ publication is verified. See the [archive qualification procedure](https://githu
   frames remain compatible; `BackendError` gains a `Protocol` variant that
   this crate does not match exhaustively, and upstream `thiserror` moves to
   2.x. No tick-path logic or cadence changes (LIM-1563, #106).
-- Pin Rust **1.99.0** across the manifest, toolchain, and CI (#98, #104).
+- Use Rust **1.100.1** for development and regular CI. Verify the
+  **1.88.0** minimum with locked CI checks and extracted archive builds (#108).
   The checkout applies alignment flags for the static ZeroMQ build on
   documented Unix targets. External Cargo roots must supply those flags
   themselves when building the optional backend; see the
   [backend feature table](https://github.com/Limen-Neural/brainstem-daemon#backends).
-- Use registry `neuromod` **0.7.0** (Cargo range `>=0.7.0, <0.8.0`; locked
-  to 0.7.0). The `SpikingNetwork::step` signature is unchanged, errors
+- Use registry `neuromod` **0.8.0** (Cargo range `>=0.8.0, <0.9.0`; locked
+  to 0.8.0). The `SpikingNetwork::step` signature is unchanged, errors
   are handled without matching individual variants, and the self-describing
   `stdp_config` / `eligibility` checkpoint shape remains supported
   (#95, LIM-1509, LIM-1538).
@@ -191,7 +192,7 @@ publication is verified. See the [archive qualification procedure](https://githu
   non-finite packet that surfaces only on the **drained** path (for example
   public `enqueue` / `try_enqueue`) skips `network.step` and spike emission
   for that tick while the daemon stays live.
-- Live restore rejects Distill values that are finite as `f64` but overflow `f32`, and requires Distill `source = "spikenaut_julia"`. The binary restores once before sockets and reuses that network for the tick loop. Live mode sets `RmStdpConfig.reward_lr = 0` so dopamine-gated R-STDP cannot retrain Distill weights; `neuromod` 0.7.0 `step` still owns decay/threshold/L1-renorm as engine contracts.
+- Live restore rejects Distill values that are finite as `f64` but overflow `f32`, and requires Distill `source = "spikenaut_julia"`. The binary restores once before sockets and reuses that network for the tick loop. Live mode sets `RmStdpConfig.reward_lr = 0` so dopamine-gated R-STDP cannot retrain Distill weights; `neuromod` 0.8.0 `step` still owns decay/threshold/L1-renorm as engine contracts.
 - Removed unconditional dependency on `corpus-ipc` git crate and system `libzmq` for core builds and tests.
 
 ## [0.1.2] - 2026-04-22 (repository history)

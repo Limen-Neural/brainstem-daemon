@@ -4,9 +4,8 @@ GitHub Actions (`.github/workflows/ci.yml`) checks that the default stub
 backend is portable, and that optional ZeroMQ features still build where
 system `libzmq` is available.
 
-All jobs install **Rust 1.99.0** — the same string as `Cargo.toml`
-`rust-version` and `rust-toolchain.toml` `channel` (see REVIEW.md
-"MSRV pin rule").
+Regular jobs use **Rust 1.100.1**. The MSRV jobs use **Rust 1.88.0**,
+the value in `Cargo.toml` (see REVIEW.md "MSRV pin rule").
 
 ## Matrix
 
@@ -15,6 +14,7 @@ All jobs install **Rust 1.99.0** — the same string as `Cargo.toml`
 | `rustfmt` | `ubuntu-latest` | n/a | `cargo fmt --check` |
 | `stub` | `ubuntu-latest`, `macos-latest`, `windows-latest` | default (empty) | `cargo clippy --locked --all-targets -- -D warnings`, `cargo build --locked`, `cargo test --locked` |
 | `corpus-ipc` | `ubuntu-latest` | `--all-features` (the `corpus-ipc` feature, which enables the optional `zmq` dependency) | clippy, build, test |
+| `msrv` | `ubuntu-latest`, `macos-latest`, `windows-latest` | default on every OS, plus `corpus-ipc` on Linux | locked all-targets check and test |
 | `packaged release` | `ubuntu-latest` | default and `corpus-ipc`, separately | archive contents, extracted build/test, strict rustdoc, isolated installs and CLI smoke, external consumers, publish dry-run |
 
 Default features are empty. Stub jobs do **not** install `libzmq` and do
@@ -40,7 +40,7 @@ The job has a 15-minute timeout as a final guard against native blocking calls.
   those OSes after you have a C++ toolchain (and optionally system
   ZeroMQ). The checkout's `.cargo/config.toml` passes the libzmq alignment
   defines for macOS triples. It does not pass them for Windows, which has
-  no `posix_memalign`. Stub and `corpus-ipc` jobs both use Rust 1.99.0.
+  no `posix_memalign`. Stub and `corpus-ipc` jobs both use Rust 1.100.1.
 - `cargo fmt --check` runs on Linux only. rustfmt output does not depend
   on the host OS.
 
@@ -56,7 +56,7 @@ optional `corpus-ipc` / `--all-features` commands on Linux.
 The `packaged release` job checks the PR's exact head SHA (or the pushed SHA
 on `main`), not the synthetic PR merge commit. It deliberately avoids checkout
 build caches. Reproduce it on Linux with Python 3.11.6+ (including tarfile's
-safe extraction filter), GCC/G++, `libzmq3-dev`, and Rust 1.99.0:
+safe extraction filter), GCC/G++, `libzmq3-dev`, and Rust 1.100.1 and 1.88.0:
 
 ```bash
 # Run from a clean, committed checkout. Use a new, empty evidence directory.
@@ -66,12 +66,13 @@ python3 .github/scripts/qualify-package.py target/package-evidence
 The driver runs these gates without `--allow-dirty`, `--no-verify`, or
 `--ignore-rust-version`:
 
-1. Record `cargo +1.99.0 package --locked --list`. Require manifests and
+1. Record `cargo +1.100.1 package --locked --list`. Require manifests and
    lockfile, README, both licenses, toolchain pin, VCS identity, and every tracked
    source/test fixture. Reject repository-only directories and build artifacts.
-2. Run `cargo +1.99.0 package --locked`, retain the `.crate` and SHA-256,
+2. Run `cargo +1.100.1 package --locked`, retain the `.crate` and SHA-256,
    verify its embedded Git identity, and extract it outside the checkout.
-3. Build/test the extracted package separately with default features and
+3. Build the extracted package with the manifest MSRV in both modes.
+   On the development toolchain, build/test the extracted package separately with default features and
    `--features corpus-ipc`. Run `cargo doc --locked --no-deps` with
    `RUSTDOCFLAGS="-D warnings"` in each mode.
 4. `cargo install --locked --path <extracted-package> --root <isolated-root>`
@@ -87,7 +88,7 @@ The driver runs these gates without `--allow-dirty`, `--no-verify`, or
 5. Build and run a tiny external path-dependent library consumer in each mode.
    It loads simulation config, restores the blank simulation network, and
    verifies that missing live checkpoints are rejected through the public API.
-6. Run `cargo +1.99.0 publish --dry-run --locked` from the clean checkout.
+6. Run `cargo +1.100.1 publish --dry-run --locked` from the clean checkout.
    Cargo packages/verifies it again; **nothing is uploaded to crates.io**.
 
 CI uploads `package-qualification-<candidate-sha>` with 90-day retention when
@@ -115,11 +116,11 @@ driver also injects the POSIX ZeroMQ flags itself. For the Linux registry
 ```bash
 stub_root="$(mktemp -d)"
 ipc_root="$(mktemp -d)"
-cargo +1.99.0 install --locked --version 0.3.0 --root "$stub_root" brainstem-daemon
+cargo +1.100.1 install --locked --version 0.3.0 --root "$stub_root" brainstem-daemon
 
 CFLAGS="${CFLAGS:+$CFLAGS }-DHAVE_POSIX_MEMALIGN -DZMQ_CACHELINE_SIZE=64" \
 CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-DHAVE_POSIX_MEMALIGN -DZMQ_CACHELINE_SIZE=64" \
-cargo +1.99.0 install --locked --version 0.3.0 --root "$ipc_root" \
+cargo +1.100.1 install --locked --version 0.3.0 --root "$ipc_root" \
   --features corpus-ipc brainstem-daemon
 ```
 
@@ -139,7 +140,7 @@ with its configured loopback ports (5755, 5756, 9755) free. Point it at the
 
 ```bash
 smoke_dir="$(mktemp -d)"
-cargo +1.99.0 run --locked --features corpus-ipc --example usefulness_transport -- \
+cargo +1.100.1 run --locked --features corpus-ipc --example usefulness_transport -- \
   --daemon "$ipc_root/bin/brainstem-daemon" \
   experiments/usefulness/config/transport-live.toml \
   experiments/usefulness/fixtures/workload.json \

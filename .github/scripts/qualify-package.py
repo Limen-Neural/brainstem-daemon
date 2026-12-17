@@ -19,7 +19,7 @@ import time
 import tomllib
 import urllib.request
 
-CARGO = ["cargo", "+1.99.0"]
+CARGO = ["cargo", "+1.100.1"]
 # Same defines as `.cargo/config.toml`. The external consumer is a different
 # Cargo root, so it does not load that file; zeromq-src is built before this
 # crate and cannot inherit a flag from this crate's build script.
@@ -339,6 +339,10 @@ def qualify_mode(gate, package, mode, features):
     gate = replace(gate, mode=mode, env=env)
     # Never reuse checkout artifacts, or artifacts from the other backend.
     gate.env["CARGO_TARGET_DIR"] = str(gate.work / f"target-{mode}")
+    manifest = tomllib.loads((package / "Cargo.toml").read_text())
+    msrv = f"+{manifest['package']['rust-version']}"
+    gate.run(f"{mode}-msrv-rustc", ["rustc", msrv, "--version", "--verbose"], package)
+    gate.run(f"{mode}-msrv-build", ["cargo", msrv, "build", "--locked"] + features, package)
     build_and_document(gate, package, features)
     simulation = smoke(gate, install(gate, package, features), package)
     run_consumer(gate, package, features, simulation)
@@ -401,7 +405,7 @@ def candidate_sha(gate, repo):
     sha = gate.run("git-sha", ["git", "rev-parse", "HEAD"], repo).strip()
     dirty = gate.run("git-status", ["git", "status", "--porcelain", "--untracked-files=no"], repo)
     require(not dirty.strip(), "qualification requires a clean committed checkout")
-    gate.run("rustc", ["rustc", "+1.99.0", "--version", "--verbose"], repo)
+    gate.run("rustc", ["rustc", "+1.100.1", "--version", "--verbose"], repo)
     gate.run("cargo", CARGO + ["--version"], repo)
     return sha
 
