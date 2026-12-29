@@ -11,6 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use temp_dir::TempDir;
@@ -21,16 +22,24 @@ const HTTP_TIMEOUT: Duration = Duration::from_millis(100);
 // The simulation startup message follows the transition to ready.
 const SIMULATION_STARTED: &str = "Simulation mode: blank";
 
+// Hold through startup, restart, and the final rebind checks so another case
+// cannot reserve a port while it is being handed off between listeners.
+static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Loopback ports for one daemon run.
 struct Ports {
     publish: SocketAddr,
     subscribe: SocketAddr,
     control: SocketAddr,
+    _guard: MutexGuard<'static, ()>,
 }
 
 impl Ports {
     /// Reserve distinct ports and return the listeners that can block startup.
     fn reserve() -> (Self, TcpListener, TcpListener) {
+        let guard = LIFECYCLE_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let publish = TcpListener::bind("127.0.0.1:0").unwrap();
         let subscribe = TcpListener::bind("127.0.0.1:0").unwrap();
         let control = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -38,6 +47,7 @@ impl Ports {
             publish: publish.local_addr().unwrap(),
             subscribe: subscribe.local_addr().unwrap(),
             control: control.local_addr().unwrap(),
+            _guard: guard,
         };
         (ports, publish, control)
     }
@@ -69,12 +79,11 @@ impl DaemonProcess {
     }
 
     fn wait_ready(&mut self, control: SocketAddr) {
-        let child = self.child();
         wait_until("daemon never became ready", || {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "daemon exited at startup"
-            );
+            if self.child().try_wait().unwrap().is_some() {
+                let (status, logs) = self.collect_output();
+                panic!("daemon exited before {control} became ready ({status})\n{logs}");
+            }
             ready(control)
         });
     }
@@ -92,8 +101,11 @@ impl DaemonProcess {
     }
 
     fn wait_for_exit(mut self, what: &str) -> (ExitStatus, String) {
-        let child = self.child();
-        wait_until(what, || child.try_wait().unwrap().is_some());
+        wait_until(what, || self.child().try_wait().unwrap().is_some());
+        self.collect_output()
+    }
+
+    fn collect_output(&mut self) -> (ExitStatus, String) {
         let output = self.0.take().unwrap().wait_with_output().unwrap();
         let logs = format!(
             "{}{}",
@@ -286,13 +298,9 @@ fn binary_pub_signals_exit_cleanly_and_release_ports() {
     // wiring regression. No subscriber is required for a successful send.
     for (signal, with_subscribers) in [("-TERM", false), ("-TERM", true), ("-INT", true)] {
         let (ports, publish, control) = Ports::reserve();
+        let config_path = write_config(&dir, &ports);
         drop((publish, control));
-        assert_signal_lifecycle(
-            &write_config(&dir, &ports),
-            &ports,
-            signal,
-            with_subscribers,
-        );
+        assert_signal_lifecycle(&config_path, &ports, signal, with_subscribers);
     }
 }
 
