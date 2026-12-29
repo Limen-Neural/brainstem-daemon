@@ -7,10 +7,10 @@
 #[path = "fixtures/temp_dir.rs"]
 mod temp_dir;
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use temp_dir::TempDir;
@@ -18,6 +18,8 @@ use temp_dir::TempDir;
 const DEADLINE: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const HTTP_TIMEOUT: Duration = Duration::from_millis(100);
+// The simulation startup message follows the transition to ready.
+const SIMULATION_STARTED: &str = "Simulation mode: blank";
 
 /// Loopback ports for one daemon run.
 struct Ports {
@@ -27,18 +29,17 @@ struct Ports {
 }
 
 impl Ports {
-    /// Reserve distinct ports, then release them for the daemon: ZMQ requires
-    /// the reservations to be gone before it binds its own socket.
-    fn reserve() -> Self {
-        let reservations: Vec<_> = (0..3)
-            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
-            .collect();
-        let address = |index: usize| reservations[index].local_addr().unwrap();
-        Self {
-            publish: address(0),
-            subscribe: address(1),
-            control: address(2),
-        }
+    /// Reserve distinct ports and return the listeners that can block startup.
+    fn reserve() -> (Self, TcpListener, TcpListener) {
+        let publish = TcpListener::bind("127.0.0.1:0").unwrap();
+        let subscribe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let control = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ports = Self {
+            publish: publish.local_addr().unwrap(),
+            subscribe: subscribe.local_addr().unwrap(),
+            control: control.local_addr().unwrap(),
+        };
+        (ports, publish, control)
     }
 
     fn pub_endpoint(&self) -> String {
@@ -52,8 +53,9 @@ struct DaemonProcess(Option<Child>);
 impl DaemonProcess {
     fn spawn(config_path: &Path) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_brainstem-daemon"))
+            .current_dir(config_path.parent().unwrap())
             .arg("--config")
-            .arg(config_path)
+            .arg(config_path.file_name().unwrap())
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -89,20 +91,37 @@ impl DaemonProcess {
         );
     }
 
-    /// Bounded wait for a successful exit that logged the signal handler.
-    fn assert_clean_exit(mut self, signal: &str) {
+    fn wait_for_exit(mut self, what: &str) -> (ExitStatus, String) {
         let child = self.child();
-        wait_until(&format!("{signal}: shutdown exceeded deadline"), || {
-            child.try_wait().unwrap().is_some()
-        });
+        wait_until(what, || child.try_wait().unwrap().is_some());
         let output = self.0.take().unwrap().wait_with_output().unwrap();
         let logs = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
-        assert!(output.status.success(), "{signal}: {logs}");
+        (output.status, logs)
+    }
+
+    /// Bounded wait for a successful exit that logged the signal handler.
+    fn assert_clean_exit(self, signal: &str) {
+        let (status, logs) = self.wait_for_exit(&format!("{signal}: shutdown exceeded deadline"));
+        assert!(status.success(), "{signal}: {logs}");
+        assert!(logs.contains(SIMULATION_STARTED), "{logs}");
         assert!(logs.contains("Termination signal received"), "{logs}");
+    }
+
+    fn assert_startup_failed(self, diagnostic: &str) -> String {
+        let (status, logs) =
+            self.wait_for_exit(&format!("{diagnostic}: startup exceeded deadline"));
+        assert!(
+            status.code().is_some_and(|code| code != 0),
+            "{status}: {logs}"
+        );
+        assert!(logs.contains(diagnostic), "expected {diagnostic:?}\n{logs}");
+        assert!(logs.contains("Address already in use"), "{logs}");
+        assert!(!logs.contains(SIMULATION_STARTED), "{logs}");
+        logs
     }
 }
 
@@ -221,22 +240,35 @@ fn assert_pub_bound_to_loopback_only(ports: &Ports) {
         .expect("default PUB must not bind all interfaces");
 }
 
-/// Clean exit must release the PUB listener, not only stop ticking.
-fn assert_ports_released(ports: &Ports) {
+fn assert_pub_released(ports: &Ports) {
     let rebound = zmq::Context::new().socket(zmq::PUB).unwrap();
     rebound.set_linger(0).unwrap();
     rebound
         .bind(&ports.pub_endpoint())
         .expect("PUB port released after exit");
+}
+
+fn assert_ports_released(ports: &Ports) {
+    assert_pub_released(ports);
     TcpListener::bind(ports.control).expect("control port released after exit");
 }
 
+fn assert_holder_active(holder: &TcpListener) {
+    let address = holder.local_addr().unwrap();
+    let err = TcpListener::bind(address).expect_err("port holder must still own the endpoint");
+    assert_eq!(err.kind(), ErrorKind::AddrInUse, "{address}: {err}");
+}
+
 /// Start the daemon, deliver `signal`, and verify a bounded, clean exit.
-fn assert_signal_lifecycle(dir: &TempDir, signal: &str, with_subscribers: bool) {
-    let ports = Ports::reserve();
-    let mut daemon = DaemonProcess::spawn(&write_config(dir, &ports));
+fn assert_signal_lifecycle(
+    config_path: &Path,
+    ports: &Ports,
+    signal: &str,
+    with_subscribers: bool,
+) {
+    let mut daemon = DaemonProcess::spawn(config_path);
     daemon.wait_ready(ports.control);
-    assert_pub_bound_to_loopback_only(&ports);
+    assert_pub_bound_to_loopback_only(ports);
 
     let context = zmq::Context::new();
     let subscribers = with_subscribers.then(|| attach_subscribers(&context, &ports.pub_endpoint()));
@@ -244,7 +276,7 @@ fn assert_signal_lifecycle(dir: &TempDir, signal: &str, with_subscribers: bool) 
     daemon.assert_clean_exit(signal);
     drop(subscribers);
     drop(context);
-    assert_ports_released(&ports);
+    assert_ports_released(ports);
 }
 
 #[test]
@@ -253,6 +285,53 @@ fn binary_pub_signals_exit_cleanly_and_release_ports() {
     // Catch a missing signal handler, unbounded teardown, or a PUB/config
     // wiring regression. No subscriber is required for a successful send.
     for (signal, with_subscribers) in [("-TERM", false), ("-TERM", true), ("-INT", true)] {
-        assert_signal_lifecycle(&dir, signal, with_subscribers);
+        let (ports, publish, control) = Ports::reserve();
+        drop((publish, control));
+        assert_signal_lifecycle(
+            &write_config(&dir, &ports),
+            &ports,
+            signal,
+            with_subscribers,
+        );
     }
+}
+
+#[test]
+fn binary_recovers_after_pub_bind_failure() {
+    let dir = TempDir::new("pub-bind-conflict");
+    let (ports, holder, control) = Ports::reserve();
+    let config_path = write_config(&dir, &ports);
+    drop(control);
+
+    DaemonProcess::spawn(&config_path).assert_startup_failed(&format!(
+        "failed to bind ZMQ PUB on {}",
+        ports.pub_endpoint()
+    ));
+    assert_holder_active(&holder);
+    TcpListener::bind(ports.control).expect("control port free after PUB bind failure");
+
+    drop(holder);
+    assert_signal_lifecycle(&config_path, &ports, "-TERM", false);
+}
+
+#[test]
+fn binary_recovers_after_control_bind_failure() {
+    let dir = TempDir::new("control-bind-conflict");
+    let (ports, publish, holder) = Ports::reserve();
+    let config_path = write_config(&dir, &ports);
+    drop(publish);
+
+    let logs = DaemonProcess::spawn(&config_path).assert_startup_failed(&format!(
+        "failed to bind control surface on {}",
+        ports.control
+    ));
+    assert!(
+        logs.contains(&format!("PUB bound on {}", ports.pub_endpoint())),
+        "{logs}"
+    );
+    assert_holder_active(&holder);
+    assert_pub_released(&ports);
+
+    drop(holder);
+    assert_signal_lifecycle(&config_path, &ports, "-TERM", false);
 }
