@@ -6,6 +6,7 @@
 [![CodeRabbit reviews](https://img.shields.io/coderabbit/prs/github/Limen-Neural/brainstem-daemon)](https://github.com/Limen-Neural/brainstem-daemon/pulls?q=is%3Apr+reviewed-by%3Aapp%2Fcoderabbitai)
 [![SonarQube quality gate](https://sonarcloud.io/api/project_badges/measure?project=Limen-Neural_brainstem-daemon&metric=alert_status)](https://sonarcloud.io/dashboard?id=Limen-Neural_brainstem-daemon)
 [![Maintainability](https://qlty.sh/gh/Limen-Neural/projects/brainstem-daemon/maintainability.svg)](https://qlty.sh/gh/Limen-Neural/projects/brainstem-daemon)
+[![CodeFactor grade](https://www.codefactor.io/repository/github/limen-neural/brainstem-daemon/badge)](https://www.codefactor.io/repository/github/limen-neural/brainstem-daemon)
 [![CodeScene Average Code Health for brainstem-daemon](https://codescene.io/projects/85251/status-badges/average-code-health?component-name=Brainstem-daemon)](https://codescene.io/projects/85251/architecture/biomarkers?component=Brainstem-daemon)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
